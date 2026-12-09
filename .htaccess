@@ -1,0 +1,2 @@
+# Keep this deploy folder's Git metadata private
+RedirectMatch 404 /\.git
