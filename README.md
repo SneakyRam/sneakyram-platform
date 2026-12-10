@@ -1,7 +1,7 @@
 # deploy/www → sneakyram.in/hero/
 
 Built static assets for the sneakyram.in hero (sky, clouds, moon, blossom tree, the boy, the viaduct and its train,
-the breeze, and `ambience.<hash>.mp3`, the forest sound that loads on the first tap).
+the breeze, the birds and bugs on the tree, and `ambience.<hash>.mp3`, the forest sound that loads on the first tap).
 Hostinger clones this branch into `public_html/hero/`; the root `public_html/index.html` loads
 `/hero/app.<hash>.js` and `/hero/app.<hash>.css`. File names are content-hashed because the site's
 `.htaccess` caches js/css/svg/woff2/jpg for a year as immutable.

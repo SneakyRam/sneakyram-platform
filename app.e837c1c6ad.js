@@ -194,10 +194,10 @@ void main(){
     float w;
     if (uSway.y < 1.5) { w = smoothstep(0.06, 0.75, length((vUv - uSway.zw) * uSpan)); w *= w; }
     else w = smoothstep(0.03, 0.0, groundH(vP.x) - vP.y);
-    vec4 a = texture(uNoise, vP * 0.3 + vec2(uTime * 0.045, 0.));
-    vec4 b = texture(uNoise, vP * 2.7 + vec2(uTime * 0.35, -uTime * 0.2));
+    vec4 a = texture(uNoise, vP * 0.3 - vec2(uTime * 0.045, 0.));          // gust patterns travel left → right
+    vec4 b = texture(uNoise, vP * 2.7 - vec2(uTime * 0.35, uTime * 0.2));
     float wave = sin(uTime*0.62 - vP.x*2.2)*0.55 + sin(uTime*1.07 - vP.x*3.7 + 1.3)*0.25 + (a.r - 0.5)*1.4;
-    uv -= ((vec2(1., 0.28) * wave * (1. + uGust) + vec2(0.6, 1.) * (b.g - 0.5) * 0.45) * uSway.x * w) / uSpan;
+    uv -= ((vec2(1., 0.28) * wave * (1. + uGust) + vec2(1., -0.2) * uGust * 0.9 + vec2(0.6, 1.) * (b.g - 0.5) * 0.45) * uSway.x * w) / uSpan;
   }
   if (uBreath > 0.) uv.y -= sin(uTime * 1.25) * uBreath * smoothstep(0.14, 0.6, vUv.y) * smoothstep(0.5, 0.62, vUv.x);
   vec4 c = texture(uTexA, uv);
@@ -233,8 +233,26 @@ uniform sampler2D uAtlas; uniform float uNight;
 out vec4 o;
 void main(){
   vec4 c = texture(uAtlas, vUv);
-  if (vB.w < 0.5 && c.a > 0.002) { vec3 rgb = c.rgb / c.a; c.rgb = mix(rgb, nightGrade(rgb) * 1.5, nightAt(uNight, vP.y)) * c.a; }
+  if ((vB.w < 0.5 || vB.w > 1.5) && c.a > 0.002) {   // 0: petals, lifted by moonlight · 2: birds and bugs, graded like the tree
+    vec3 rgb = c.rgb / c.a; c.rgb = mix(rgb, nightGrade(rgb) * (vB.w > 1.5 ? 1. : 1.5), nightAt(uNight, vP.y)) * c.a;
+  }
   o = c * vB.x;
+}`;
+
+/* ------------------------------ the breeze: soft tapered ribbons of air ------------------------------ */
+const VS_WIND = `#version 300 es
+layout(location=0) in vec4 aV;            // x, y (scene units), across the ribbon (-1..1), opacity
+uniform vec2 uView;
+out vec2 vA;
+void main(){ vA = aV.zw; gl_Position = vec4(aV.xy / uView * 2. - 1., 0., 1.); }`;
+const FS_WIND = `#version 300 es
+precision mediump float;
+in vec2 vA; uniform float uNight; out vec4 o;
+void main(){
+  float d = abs(vA.x);                     // a crisp brushed core in the middle third, a faint halo of moving air around it
+  float a = vA.y * min(1., smoothstep(0.42, 0.2, d) * 0.9 + (1. - d) * (1. - d) * 0.22);
+  vec3 c = mix(vec3(1.0, 0.995, 0.975), vec3(0.74, 0.81, 1.0), uNight);
+  o = vec4(c * a, a);
 }`;
 
 /* ------------------------------ copy the cached background to the screen ------------------------------ */
@@ -504,7 +522,7 @@ function tileNoise(n, cells, rng) {
   }
   return out;
 }
-function makeNoiseTexture(gl) {
+function noiseBytes() {
   const n = 256, rng = mulberry32(17);
   const c4 = tileNoise(n, 4, rng), c6 = tileNoise(n, 6, rng), c16 = tileNoise(n, 16, rng), c32 = tileNoise(n, 32, rng);
   const c9 = tileNoise(n, 9, rng), c12 = tileNoise(n, 12, rng);
@@ -515,7 +533,7 @@ function makeNoiseTexture(gl) {
     data[i * 4 + 2] = Math.round(c16[i] * 255);
     data[i * 4 + 3] = Math.round(c32[i] * 255);
   }
-  return glTexture(gl, n, n, { data, repeat: true });
+  return data;
 }
 function makePaperTexture(gl) {
   const n = 256, rng = mulberry32(99);
@@ -620,7 +638,7 @@ function trimTiles(canvases, cols, margin) {
 }
 
 /* ============================ Painter ============================ */
-const NO_SWAY = [0, 0, 0, 0], NO_CLIP = [1, 0], NO_EMIT = [0, 0];
+const NO_SWAY = [0, 0, 0, 0], NO_CLIP = [1, 0], NO_EMIT = [0, 0], NO_SHIFT = [0, 0];
 
 class Painter {
   constructor(canvas) {
@@ -630,7 +648,7 @@ class Painter {
     this.gl = gl;
     this.P = glPrograms(gl, {
       sky: [VS_FULL, FS_SKY], stars: [VS_STARS, FS_STARS], moonBake: [VS_FULL, FS_MOON_BAKE], moon: [VS_RECT, FS_MOON],
-      layer: [VS_RECT, FS_LAYER], part: [VS_PART, FS_PART], blit: [VS_FULL, FS_BLIT],
+      layer: [VS_RECT, FS_LAYER], part: [VS_PART, FS_PART], blit: [VS_FULL, FS_BLIT], wind: [VS_WIND, FS_WIND],
       front: [VS_SPHERE, FS_SPHERE_FRONT], back: [VS_SPHERE, FS_SPHERE_BACK], combine: [VS_FULL, FS_COMBINE], cstyle: [VS_FULL, FS_CLOUD_STYLE],
     });
     const vao = (setup) => { const v = gl.createVertexArray(); gl.bindVertexArray(v); setup(); gl.bindVertexArray(null); return v; };
@@ -642,7 +660,7 @@ class Painter {
       this.sphBuf = buf(new Float32Array(4)); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0); gl.vertexAttribDivisor(1, 1);
     });
     this.partGroups = {};
-    for (const name of ['steam', 'petals', 'flies']) {
+    for (const name of ['steam', 'petals', 'flies', 'birds', 'life']) {
       const g = { count: 0 };
       g.vao = vao(() => {
         buf(new Float32Array([-0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, 0.5])); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
@@ -652,7 +670,13 @@ class Painter {
       });
       this.partGroups[name] = g;
     }
-    this.noiseTex = makeNoiseTexture(gl);
+    this.windVao = vao(() => {
+      this.windBuf = buf(new Float32Array(2048 * 4), gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
+    });
+    this.windStrips = [];
+    this.noise = noiseBytes();               // kept on the CPU too, so swayAt() can follow the wind exactly
+    this.noiseTex = glTexture(gl, 256, 256, { data: this.noise, repeat: true });
     this.paperTex = makePaperTexture(gl);
     this.layers = {};
     this.clouds = [];
@@ -770,7 +794,7 @@ class Painter {
   setLayer(name, canvasA, canvasB, rect, opts = {}) {
     const gl = this.gl;
     this.dropLayer(name);
-    if (name === 'backdrop' && this.bg) this.bg.valid = false;
+    if ((name === 'backdrop' || name === 'skyDetail') && this.bg) this.bg.valid = false;
     const L = { a: glTexture(gl, 0, 0, { source: canvasA }), rect, ...opts };
     L.tiles = opts.tiles ? trimTiles(opts.tiles === true ? [canvasA] : opts.tiles, opts.tileCols || 8, opts.tileMargin || 0.02) : null;
     L.b = canvasB ? glTexture(gl, 0, 0, { source: canvasB }) : null;
@@ -807,12 +831,50 @@ class Painter {
     this.atlas = glTexture(this.gl, 0, 0, { source: canvas, mip: true });
     this.atlasCells = [cols, rows];
   }
+  setWind(data, verts, strips) {
+    this.windStrips = strips;
+    if (!verts) return;
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.windBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, Math.min(verts, 2048) * 4);
+  }
+  drawWind(S) {
+    if (!this.windStrips.length) return;
+    const gl = this.gl, P = this.P.wind;
+    gl.useProgram(P.p);
+    gl.uniform2f(P.u.uView, this.aspect, 1);
+    gl.uniform1f(P.u.uNight, S.night);
+    gl.bindVertexArray(this.windVao);
+    for (const [first, count] of this.windStrips) gl.drawArrays(gl.TRIANGLE_STRIP, first, count);
+  }
   setParticles(name, data, count) {
     const gl = this.gl, g = this.partGroups[name];
     g.count = Math.min(256, count);
     if (!g.count) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, g.buf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, g.count * 8);
+  }
+
+  /* CPU twin of the wind warp in FS_LAYER (keep the two in step): how far the painting of layer `name`,
+     drawn at offset `off`, appears shifted at scene point (x, y). Things sitting on the tree add this so
+     they ride the very branch under them instead of sliding over it. */
+  swayAt(name, x, y, S, off) {
+    const L = this.layers[name], sw = L && L.sway;
+    if (!sw || sw[1] > 1.5) return NO_SHIFT;
+    const r = L.rect, px = r[0] + off[0] + sw[2] * r[2], py = r[1] + off[1] + sw[3] * r[3];
+    let w = smoothstep(0.06, 0.75, Math.hypot(x - px, y - py)); w *= w;
+    if (w <= 0) return NO_SHIFT;
+    const t = S.time, g = S.gust;
+    const a = this.noiseAt(x * 0.3 - t * 0.045, y * 0.3, 0), b = this.noiseAt(x * 2.7 - t * 0.35, y * 2.7 - t * 0.2, 1);
+    const wave = Math.sin(t * 0.62 - x * 2.2) * 0.55 + Math.sin(t * 1.07 - x * 3.7 + 1.3) * 0.25 + (a - 0.5) * 1.4;
+    const k = sw[0] * w, bn = (b - 0.5) * 0.45, wg = wave * (1 + g);
+    return [(wg + g * 0.9 + 0.6 * bn) * k, (0.28 * wg - 0.18 * g + bn) * k];
+  }
+  noiseAt(u, v, ch) {                   // bilinear, repeating: what texture() returns for the 256² noise
+    const n = 256, d = this.noise, x = u * n - 0.5, y = v * n - 0.5, i = Math.floor(x), j = Math.floor(y), fx = x - i, fy = y - j;
+    const i0 = ((i % n) + n) % n, i1 = (i0 + 1) % n, j0 = ((j % n) + n) % n, j1 = (j0 + 1) % n;
+    const a = d[(j0 * n + i0) * 4 + ch], b = d[(j0 * n + i1) * 4 + ch], c = d[(j1 * n + i0) * 4 + ch], e = d[(j1 * n + i1) * 4 + ch];
+    return ((a + (b - a) * fx) * (1 - fy) + (c + (e - c) * fx) * fy) / 255;
   }
 
   drawLayer(L, x, y, extra) {
@@ -888,6 +950,8 @@ class Painter {
     gl.bindVertexArray(this.triVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    if (this.layers.skyDetail) { this.useLayerProgram(S); this.drawLayer(this.layers.skyDetail, 0, 0); }
     if (S.night > 0.3 && this.starVao) {
       P = this.P.stars;
       gl.useProgram(P.p);
@@ -951,7 +1015,8 @@ class Painter {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    // the moving parts: the train between the two halves of the valley, then the foreground
+    // the moving parts: birds in the sky, the train between the two halves of the valley, then the foreground
+    if (this.partGroups.birds.count) this.drawParticles('birds', S);
     this.useLayerProgram(S);
     const Ls = this.layers, fg = S.fgOff;
     if (Ls.train && S.train.visible) {
@@ -962,7 +1027,9 @@ class Painter {
     if (this.partGroups.steam.count) { this.drawParticles('steam', S); this.useLayerProgram(S); }
     if (Ls.backdropFront) this.drawLayer(Ls.backdropFront, mg[0], mg[1]);
     if (Ls.tree) this.drawLayer(Ls.tree, fg[0], fg[1]);
+    if (this.partGroups.life.count) { this.drawParticles('life', S); this.useLayerProgram(S); }   // birds and bugs on the tree
     if (Ls.meadow) this.drawLayer(Ls.meadow, fg[0], fg[1]);
+    if (this.windStrips.length) { this.drawWind(S); this.useLayerProgram(S); }
     if (Ls.boy) this.drawLayer(Ls.boy, fg[0], fg[1]);
     this.drawParticles('petals', S);
     if (S.night > 0.02) this.drawParticles('flies', S, true);
@@ -1177,6 +1244,40 @@ function blossomDots(V, rng, m, r, fr) {
   g.fillStyle = 'rgba(176,170,74,0.85)'; g.fill(ctr);
 }
 
+/* little sprays of flowers sitting on a mass's outline, so the silhouette reads as blossom, not cloud */
+function edgeBlossoms(V, rng, outline, m, fr, count) {
+  const g = V.g, k = V.k, f = fr * k;
+  if (f < 0.9) return;
+  const r = Math.max(m.rx, m.ry);
+  const lit = new Path2D(), sh = new Path2D(), ctr = new Path2D();
+  for (let i = 0; i < count; i++) {
+    const q = outline[(rng() * outline.length) | 0];
+    const dx = q[0] - m.x, dy = q[1] - m.y, dl = Math.hypot(dx, dy) || 1;
+    const side = (dx * LIGHT[0] + dy * LIGHT[1]) / dl;
+    if (side < -0.55 && rng() < 0.7) continue;                 // fewer on the shaded underside
+    const cx = q[0] + dx / dl * fr * 0.6, cy = q[1] + dy / dl * fr * 0.6;
+    const n = 3 + ((rng() * 4) | 0);
+    for (let j = 0; j < n; j++) {
+      const a = rng() * 6.283, d = Math.sqrt(rng()) * fr * 2.2;
+      const px = V.X(cx + Math.cos(a) * d), py = V.Y(cy + Math.sin(a) * d), sz = f * (0.65 + rng() * 0.5), rot = rng() * 6.28;
+      const P = side > -0.2 ? lit : sh;
+      for (let t = 0; t < 5; t++) {
+        const b = rot + t * 1.2566, qx = px + Math.cos(b) * sz * 0.58, qy = py + Math.sin(b) * sz * 0.58;
+        P.moveTo(qx + sz * 0.42, qy); P.arc(qx, qy, sz * 0.42, 0, 6.283);
+      }
+      ctr.moveTo(px + sz * 0.2, py); ctr.arc(px, py, sz * 0.2, 0, 6.283);
+    }
+  }
+  const d = Math.max(0.6, f * 0.22);
+  g.save();
+  g.translate(d * 0.7, d); g.fillStyle = 'rgba(120,100,180,0.45)'; g.fill(lit); g.fill(sh);
+  g.restore();
+  g.fillStyle = '#fffefa'; g.fill(lit);
+  g.fillStyle = '#dcd4ef'; g.fill(sh);
+  g.lineWidth = Math.max(0.4, f * 0.1); g.strokeStyle = 'rgba(110,90,140,0.55)'; g.stroke(lit); g.stroke(sh);
+  g.fillStyle = 'rgba(188,176,78,0.95)'; g.fill(ctr);
+}
+
 /* tiny leaves peeking out at a mass's edge */
 function leafTicks(V, rng, outline, count, size) {
   const g = V.g, k = V.k, L = size * k;
@@ -1234,7 +1335,7 @@ function paintClumpMass(V, rng, m, pal, o = {}) {
       if (on) { edges.moveTo(V.X(q[0]), V.Y(q[1])); edges.lineTo(V.X(q2[0]), V.Y(q2[1])); }
     }
     if (fr > 0.9 && flowers < maxFlowers) {
-      const nf = Math.min(4, 1 + ((c.rr * c.rr * k * k) / (fr * fr * 9) | 0));
+      const nf = Math.min(o.flowersPerClump || 4, 1 + ((c.rr * c.rr * k * k) / (fr * fr * 9) | 0));
       flowers += nf;
       for (let j = 0; j < nf; j++) {
         const a = rng() * 6.283, d = Math.sqrt(rng()) * c.rr * 0.85;
@@ -1266,6 +1367,17 @@ function paintClumpMass(V, rng, m, pal, o = {}) {
   const bx = V.X(m.x - m.rx * 1.35), by = V.Y(m.y + m.ry * 1.35), bw = m.rx * 2.7 * k, bh = m.ry * 2.7 * k;
   g.fillRect(bx, by, bw, bh);
   hatchMass(V, rng, m, pal.hatch, o.hatch ?? 0.7);
+  if (o.stipple) {                       // ink stipple, thickest in the deepest shade
+    const st = new Path2D(), n = Math.round(rp * rp / 55 * o.stipple), dr = Math.max(0.45, k * 0.0006);
+    for (let i = 0; i < n; i++) {
+      const a = rng() * 6.283, rr = Math.sqrt(rng()) * 0.95;
+      const x = m.x + Math.cos(a) * m.rx * rr, y = m.y + Math.sin(a) * m.ry * rr;
+      const side = ((x - m.x) * LIGHT[0] + (y - m.y) * LIGHT[1]) / r;
+      if (side > -0.1 - rng() * 0.5) continue;
+      st.moveTo(V.X(x) + dr, V.Y(y)); st.arc(V.X(x), V.Y(y), dr * (0.6 + rng() * 0.7), 0, 6.283);
+    }
+    g.fillStyle = pal.ink; g.globalAlpha = 0.55; g.fill(st); g.globalAlpha = 1;
+  }
   g.restore();
   const w = Math.max(0.6, (o.ink ?? 1) * Math.min(1.6, 0.5 + rp * 0.008));
   inkOutline(V, outline, m.x, m.y, pal.ink, w, rng, { breaks: o.breaks ?? 0.2 });
@@ -1277,7 +1389,10 @@ function paintForest(V, rng, x0, x1, yBase, hLo, hHi, pals, o = {}) {
   const g = V.g, k = V.k;
   const body = new Path2D();
   body.moveTo(V.X(x0), V.Y(yBase - 0.02));
-  for (let x = x0; x <= x1 + 0.01; x += 0.01) body.lineTo(V.X(x), V.Y(yBase + hLo * (0.45 + 0.15 * Math.sin(x * 37 + 1.3))));
+  for (let x = x0; x <= x1 + 0.005; x += 0.005) {      // the undergrowth slopes down at both ends instead of stopping in a wall
+    const e = smoothstep(x0, x0 + 0.07, x) * smoothstep(x1, x1 - 0.07, x);
+    body.lineTo(V.X(x), V.Y(yBase - 0.02 + (0.02 + hLo * (0.45 + 0.15 * Math.sin(x * 37 + 1.3))) * Math.sqrt(e)));
+  }
   body.lineTo(V.X(x1), V.Y(yBase - 0.02)); body.closePath();
   for (let x = x0 + 0.03 + rng() * 0.05; x < x1 - 0.02; x += (o.tallGap || 0.09) + rng() * 0.08) {
     paintRoundTree(V, rng, x, yBase - 0.005, hHi * (o.tall || 1.5) * (1 + rng() * 0.33), rng() < 0.5 ? pals[0] : pals[1], { masses: 4, hatch: 0.7, ink: o.ink ?? 0.9 });
@@ -1554,10 +1669,10 @@ function buildBackdropFront(L, k) {
 /* ------------------------------ the meadow (foreground ground) ------------------------------ */
 function buildMeadow(L, k) {
   const G = L.ground, A = L.A, rng = mulberry32(31);
-  const x0 = -0.06, x1 = A + 0.06, y0 = -0.03, yTop = Math.max(G[0], G[1]) + 0.05;
+  const x0 = -0.06, x1 = A + 0.06, y0 = -0.03, yTop = Math.max(G[0], G[1]) + 0.04;
   const V = makeView(x0, y0, x1, yTop, k), g = V.g;
   const gh = (x) => groundHeight(G, x);
-  const step = 2 / V.k;
+  const step = 2 / V.k, span = x1 - x0, dens = Math.min(1, k / 1100);
   const body = new Path2D();
   body.moveTo(V.X(x0), V.Y(y0));
   for (let x = x0; x <= x1 + step; x += step) body.lineTo(V.X(x), V.Y(gh(x)));
@@ -1568,13 +1683,20 @@ function buildMeadow(L, k) {
   g.save();
   g.fillStyle = gr; g.fill(body);
   g.clip(body);
-  const W = (x1 - x0) * k, H = (yTop - y0) * k;
-  for (let i = 0; i < 30; i++) {          // variegated wash
-    const bx = x0 + rng() * (x1 - x0), by = y0 + rng() * (yHi - y0), br = (0.04 + rng() * 0.12) * k;
-    const c = ['rgba(214,232,120,0.3)', 'rgba(60,120,80,0.22)', 'rgba(120,170,70,0.25)', 'rgba(90,110,170,0.12)'][(rng() * 4) | 0];
-    const rg = g.createRadialGradient(V.X(bx), V.Y(by), 0, V.X(bx), V.Y(by), br);
+  const W = span * k, H = (yTop - y0) * k;
+  const blob = (bx, by, br, c, sx = 1) => {
+    const rg = g.createRadialGradient(0, 0, 0, 0, 0, br);
     rg.addColorStop(0, c); rg.addColorStop(1, c.replace(/[\d.]+\)$/, '0)'));
-    g.fillStyle = rg; g.fillRect(V.X(bx) - br, V.Y(by) - br, br * 2, br * 2);
+    g.save(); g.translate(V.X(bx), V.Y(by)); g.scale(sx, 1);
+    g.fillStyle = rg; g.fillRect(-br, -br, br * 2, br * 2);
+    g.restore();
+  };
+  for (let i = 0; i < 30; i++) {          // variegated wash
+    const c = ['rgba(214,232,120,0.3)', 'rgba(60,120,80,0.22)', 'rgba(120,170,70,0.25)', 'rgba(90,110,170,0.12)'][(rng() * 4) | 0];
+    blob(x0 + rng() * span, y0 + rng() * (yHi - y0), (0.04 + rng() * 0.12) * k, c);
+  }
+  for (let i = 0; i < span * 14; i++) {    // sunlit dapples, stretched along the ground
+    blob(x0 + rng() * span, y0 + rng() * (yHi - y0) * 0.9, (0.012 + rng() * 0.03) * k, 'rgba(236,246,150,0.32)', 2.6);
   }
   // the tree's cool shadow on the grass, dappled at the edge
   if (L.shade) {
@@ -1585,57 +1707,113 @@ function buildMeadow(L, k) {
     const pts2 = scallop(rng, sx + srx * 0.1, sy - 0.004, srx * 0.6, 0.012, { bumps: 9, h: 0.3 });
     g.fillStyle = 'rgba(70,92,150,0.22)'; g.fill(smoothPath(V, pts2));
   }
-  // grass: short strokes leaning with the wind, lighter near the horizon, ink in the foreground
-  const cols = ['#d6ea8a', '#9fcb5a', '#6ea64a', '#3f7637', '#2a4f2a'];
+  // grass: fine strokes leaning with the wind, lighter near the horizon, ink in the foreground
+  const cols = ['#d6ea8a', '#b3d465', '#8cc055', '#5f9a44', '#3c7036', '#26492a'];
   const paths = cols.map(() => new Path2D());
-  const nStrokes = Math.round((x1 - x0) * 2600 * Math.min(1, k / 1100));
+  const nStrokes = Math.round(span * 4400 * dens);
   for (let i = 0; i < nStrokes; i++) {
-    const x = x0 + rng() * (x1 - x0), top = gh(x);
+    const x = x0 + rng() * span, top = gh(x);
     const t = Math.pow(rng(), 0.8);
-    const y = top - 0.003 - t * (top - y0);
-    const len = (0.004 + t * 0.013) * (0.6 + rng() * 0.8) * k;
-    const lean = -0.35 + (rng() - 0.5) * 0.5;
-    let ci = t < 0.25 ? (rng() < 0.6 ? 0 : 1) : t < 0.6 ? (rng() < 0.5 ? 1 : 2) : (rng() < 0.45 ? 2 : 3);
-    if (t > 0.55 && rng() < 0.12) ci = 4;
+    const y = top - 0.002 - t * (top - y0);
+    const len = (0.0026 + t * 0.0085) * (0.6 + rng() * 0.8) * k;
+    const lean = 0.35 + (rng() - 0.5) * 0.55;
+    let ci = Math.min(4, Math.floor(t * 4.2 + rng() * 1.3));
+    if (t > 0.5 && rng() < 0.1) ci = 5;
     const p = paths[ci], px = V.X(x), py = V.Y(y);
     p.moveTo(px, py); p.quadraticCurveTo(px + lean * len * 0.3, py - len * 0.6, px + lean * len, py - len);
   }
   g.lineCap = 'round';
-  paths.forEach((p, i) => { g.strokeStyle = cols[i]; g.lineWidth = Math.max(0.7, k * (i === 4 ? 0.0011 : 0.0016)); g.stroke(p); });
+  paths.forEach((p, i) => { g.strokeStyle = cols[i]; g.lineWidth = Math.max(0.6, k * (i === 5 ? 0.0008 : 0.0011)); g.stroke(p); });
+  // clover: little trefoils tucked between the blades
+  const clover = new Path2D(), cloverHi = new Path2D();
+  for (let i = 0; i < span * 110 * dens; i++) {
+    const x = x0 + rng() * span, t = Math.pow(rng(), 0.7), y = gh(x) - 0.006 - t * (gh(x) - y0) * 0.9;
+    const r = (0.0009 + t * 0.0012) * k, px = V.X(x), py = V.Y(y), rot = rng() * 6.28;
+    for (let j = 0; j < 3; j++) {
+      const a = rot + j * 2.094, qx = px + Math.cos(a) * r, qy = py + Math.sin(a) * r * 0.7;
+      clover.moveTo(qx + r, qy); clover.arc(qx, qy, r, 0, 6.283);
+      cloverHi.moveTo(qx + r * 0.35, qy - r * 0.2); cloverHi.arc(qx, qy - r * 0.2, r * 0.35, 0, 6.283);
+    }
+  }
+  g.fillStyle = '#4f8f43'; g.fill(clover);
+  g.fillStyle = 'rgba(190,226,130,0.7)'; g.fill(cloverHi);
   // hatching in the low foreground
   const hp = new Path2D();
-  for (let i = 0; i < (x1 - x0) * 120; i++) {
-    const x = x0 + rng() * (x1 - x0), y = y0 + rng() * (gh(x) - y0) * 0.55;
-    const px = V.X(x), py = V.Y(y), gap = k * 0.0028;
+  for (let i = 0; i < span * 150; i++) {
+    const x = x0 + rng() * span, y = y0 + rng() * (gh(x) - y0) * 0.55;
+    const px = V.X(x), py = V.Y(y), gap = k * 0.002;
     for (let j = 0; j < 4; j++) { hp.moveTo(px + j * gap, py); hp.lineTo(px + j * gap + gap * 1.2, py - gap * 2.6); }
   }
-  g.strokeStyle = 'rgba(34,74,40,0.35)'; g.lineWidth = Math.max(0.6, k * 0.0009); g.stroke(hp);
-  // flowers: daisies, buttercups, a few violets — more of them up close
-  const daisy = new Path2D(), yellow = new Path2D(), violet = new Path2D(), dots = new Path2D();
-  for (let i = 0; i < (x1 - x0) * 260; i++) {
-    const x = x0 + rng() * (x1 - x0), t = Math.pow(rng(), 0.6), y = gh(x) - 0.006 - t * (gh(x) - y0) * 0.95;
-    const s = (0.0012 + t * 0.0028) * k, px = V.X(x), py = V.Y(y), q = rng();
-    if (q < 0.5) {
-      for (let j = 0; j < 5; j++) { const a = j * 1.2566 + rng(); daisy.moveTo(px + Math.cos(a) * s + s * 0.45, py + Math.sin(a) * s * 0.6); daisy.arc(px + Math.cos(a) * s, py + Math.sin(a) * s * 0.6, s * 0.45, 0, 6.283); }
-      dots.moveTo(px + s * 0.3, py); dots.arc(px, py, s * 0.3, 0, 6.283);
-    } else if (q < 0.82) { yellow.moveTo(px + s * 0.7, py); yellow.arc(px, py, s * 0.7, 0, 6.283); }
-    else { violet.moveTo(px + s * 0.6, py); violet.arc(px, py, s * 0.6, 0, 6.283); }
+  g.strokeStyle = 'rgba(34,74,40,0.32)'; g.lineWidth = Math.max(0.5, k * 0.0007); g.stroke(hp);
+  // ink stipple
+  const dots = new Path2D();
+  for (let i = 0; i < span * 420 * dens; i++) {
+    const x = x0 + rng() * span, y = y0 + rng() * (gh(x) - y0), r = (0.3 + rng() * 0.45) * Math.max(1, k / 1000);
+    dots.moveTo(V.X(x) + r, V.Y(y)); dots.arc(V.X(x), V.Y(y), r, 0, 6.283);
   }
+  g.fillStyle = 'rgba(30,64,36,0.45)'; g.fill(dots);
+  // flowers, small and many: daisies with real petals, buttercups, violets
+  const daisy = new Path2D(), daisyEdge = new Path2D(), yellow = new Path2D(), violet = new Path2D(), eye = new Path2D();
+  for (let i = 0; i < span * 380 * dens; i++) {
+    const x = x0 + rng() * span, t = Math.pow(rng(), 0.6), y = gh(x) - 0.005 - t * (gh(x) - y0) * 0.95;
+    const s = (0.0009 + t * 0.0021) * k, px = V.X(x), py = V.Y(y), q = rng();
+    if (q < 0.5) {
+      const n = 7 + ((rng() * 3) | 0), rot = rng() * 6.28;
+      for (let j = 0; j < n; j++) {
+        const a = rot + j * 6.283 / n, ex = px + Math.cos(a) * s * 0.75, ey = py + Math.sin(a) * s * 0.45;
+        daisy.moveTo(ex + s * 0.42, ey); daisy.ellipse(ex, ey, s * 0.42, s * 0.18, a, 0, 6.283);
+      }
+      if (s > 3) { daisyEdge.moveTo(px + s * 1.1, py); daisyEdge.ellipse(px, py, s * 1.1, s * 0.62, 0, 0, 6.283); }
+      eye.moveTo(px + s * 0.26, py); eye.arc(px, py, s * 0.26, 0, 6.283);
+    } else if (q < 0.8) {
+      for (let j = 0; j < 5; j++) { const a = j * 1.2566 + rng() * 0.3, ex = px + Math.cos(a) * s * 0.45, ey = py + Math.sin(a) * s * 0.3; yellow.moveTo(ex + s * 0.36, ey); yellow.arc(ex, ey, s * 0.36, 0, 6.283); }
+    } else {
+      for (let j = 0; j < 5; j++) { const a = j * 1.2566, ex = px + Math.cos(a) * s * 0.4, ey = py + Math.sin(a) * s * 0.28; violet.moveTo(ex + s * 0.3, ey); violet.arc(ex, ey, s * 0.3, 0, 6.283); }
+    }
+  }
+  g.fillStyle = 'rgba(70,110,60,0.25)'; g.fill(daisyEdge);
   g.fillStyle = '#fbfaf2'; g.fill(daisy);
-  g.fillStyle = '#f0cf4a'; g.fill(yellow); g.fill(dots);
+  g.fillStyle = '#f0cf4a'; g.fill(yellow); g.fill(eye);
   g.fillStyle = '#b9a2e3'; g.fill(violet);
+  // dandelion clocks: a thin stem and a ball of seed threads
+  const stems = new Path2D(), threads = new Path2D(), heads = new Path2D();
+  for (let i = 0; i < span * 14; i++) {
+    const x = x0 + rng() * span, t = 0.45 + rng() * 0.55, base = gh(x) - 0.004 - t * (gh(x) - y0) * 0.9;
+    const h = (0.009 + rng() * 0.012) * k, r = (0.0028 + rng() * 0.0016) * k, px = V.X(x), py = V.Y(base), lean = (rng() - 0.5) * h * 0.25;
+    const hx = px + lean, hy = py - h;
+    stems.moveTo(px, py); stems.quadraticCurveTo(px + lean * 0.2, py - h * 0.5, hx, hy);
+    heads.moveTo(hx + r * 0.85, hy); heads.arc(hx, hy, r * 0.85, 0, 6.283);
+    for (let j = 0; j < 16; j++) { const a = j * 0.3927 + rng() * 0.2; threads.moveTo(hx, hy); threads.lineTo(hx + Math.cos(a) * r, hy + Math.sin(a) * r); }
+  }
+  g.strokeStyle = 'rgba(60,96,52,0.9)'; g.lineWidth = Math.max(0.6, k * 0.0006); g.stroke(stems);
+  g.fillStyle = 'rgba(255,255,250,0.35)'; g.fill(heads);
+  g.strokeStyle = 'rgba(255,255,252,0.9)'; g.lineWidth = Math.max(0.4, k * 0.00035); g.stroke(threads);
+  // a few tall seed-head stalks in the very front
+  const stalks = new Path2D(), seeds = new Path2D();
+  for (let i = 0; i < span * 22; i++) {
+    const x = x0 + rng() * span, base = y0 + rng() * 0.02, px = V.X(x), py = V.Y(base);
+    const h = (0.018 + rng() * 0.02) * k, bend = (0.35 + rng() * 0.3) * h * 0.4;
+    const tx = px + bend, ty = py - h;
+    stalks.moveTo(px, py); stalks.quadraticCurveTo(px + bend * 0.2, py - h * 0.6, tx, ty);
+    for (let j = 0; j < 6; j++) {
+      const u = 0.55 + j * 0.08, sx = px + bend * u * u, sy = py - h * u, side = j % 2 ? 1 : -1;
+      seeds.moveTo(sx + side * h * 0.05 + h * 0.03, sy); seeds.ellipse(sx + side * h * 0.05, sy, h * 0.03, h * 0.012, side * 0.6, 0, 6.283);
+    }
+  }
+  g.strokeStyle = 'rgba(120,138,62,0.9)'; g.lineWidth = Math.max(0.6, k * 0.0006); g.stroke(stalks);
+  g.fillStyle = '#c9c27a'; g.fill(seeds);
   // fallen petals near the tree
   if (L.shade) {
     const pp = new Path2D();
-    for (let i = 0; i < 70; i++) {
+    for (let i = 0; i < 110; i++) {
       const x = L.shade[0] + (rng() - 0.5) * L.shade[1] * 2.4, y = gh(x) - 0.002 - rng() * 0.04;
-      const px = V.X(x), py = V.Y(y), s = (0.0016 + rng() * 0.0014) * k;
+      const px = V.X(x), py = V.Y(y), s = (0.0011 + rng() * 0.001) * k;
       pp.moveTo(px + s, py); pp.ellipse(px, py, s, s * 0.55, rng() * 3, 0, 6.283);
     }
     g.fillStyle = '#fbf8ff'; g.fill(pp);
   }
   g.restore();
-  // the inked horizon line, with tufts standing proud of it
+  // the inked horizon line, with fine tufts standing proud of it
   const ink = new Path2D();
   let gap = 0;
   for (let x = x0; x < x1; x += step * 2) {
@@ -1643,15 +1821,15 @@ function buildMeadow(L, k) {
     if (rng() < 0.02) { gap = 3 + ((rng() * 8) | 0); continue; }
     ink.moveTo(V.X(x), V.Y(gh(x))); ink.lineTo(V.X(x + step * 2), V.Y(gh(x + step * 2)));
   }
-  g.lineCap = 'round'; g.strokeStyle = '#335a2f'; g.lineWidth = Math.max(0.9, k * 0.0013); g.stroke(ink);
-  const bladeCols = ['#bfe07a', '#86bd52', '#4f8c3e', '#2c5a2c'];
+  g.lineCap = 'round'; g.strokeStyle = '#335a2f'; g.lineWidth = Math.max(0.8, k * 0.001); g.stroke(ink);
+  const bladeCols = ['#c4e27e', '#98c85a', '#6aa64a', '#3f7a3a', '#2a522a'];
   const blades = bladeCols.map(() => new Path2D());
-  for (let x = x0; x < x1; x += 0.0022 + rng() * 0.004) {
-    const n = 1 + ((rng() * 3) | 0), tall = rng() < 0.08 ? 1.8 : 1;
+  for (let x = x0; x < x1; x += 0.0014 + rng() * 0.0026) {
+    const n = 1 + ((rng() * 3) | 0), tall = rng() < 0.07 ? 1.7 : 1;
     for (let j = 0; j < n; j++) {
-      const bx = x + (rng() - 0.5) * 0.003, by = gh(bx) - 0.002;
-      const h = (0.005 + rng() * 0.012) * tall, lean = (-0.5 + (rng() - 0.5) * 0.9) * h, w = 0.0009 + rng() * 0.0008;
-      const P = blades[(rng() * 4) | 0];
+      const bx = x + (rng() - 0.5) * 0.002, by = gh(bx) - 0.0015;
+      const h = (0.003 + rng() * 0.0075) * tall, lean = (0.5 + (rng() - 0.5) * 0.9) * h, w = 0.0005 + rng() * 0.0006;
+      const P = blades[(rng() * 5) | 0];
       P.moveTo(V.X(bx - w), V.Y(by));
       P.quadraticCurveTo(V.X(bx + lean * 0.3), V.Y(by + h * 0.6), V.X(bx + lean), V.Y(by + h));
       P.quadraticCurveTo(V.X(bx + lean * 0.25 + w * 0.4), V.Y(by + h * 0.5), V.X(bx + w), V.Y(by));
@@ -1659,8 +1837,8 @@ function buildMeadow(L, k) {
     }
   }
   blades.forEach((p, i) => { g.fillStyle = bladeCols[i]; g.fill(p); });
-  g.strokeStyle = 'rgba(38,74,36,0.75)'; g.lineWidth = Math.max(0.5, k * 0.0006); g.stroke(blades[3]); g.stroke(blades[2]);
-  grainOver(V, 0.8);
+  g.strokeStyle = 'rgba(38,74,36,0.7)'; g.lineWidth = Math.max(0.4, k * 0.0005); g.stroke(blades[4]); g.stroke(blades[3]);
+  grainOver(V, 0.75);
   return { canvas: V.c, rect: V.rect };
 }
 
@@ -1765,15 +1943,315 @@ function buildTrain(k, H) {
   return { canvas: c, glow: e, rect: [-padL * H, -padB * H, w / k, h / k], len: TRAIN_LEN * H, chimney: [0.245 * H, 1.0 * H] };
 }
 
+/* ------------------------------ the sky's own detail ------------------------------ */
+// By day: watercolor blooms (pigment pooled or lifted, each with a dried edge), dry-brush streaks and soft
+// cirrus combed out by the wind. By night: the Milky Way rising beside the moon (a glowing band, its bright
+// clumps, a dark dust rift and thousands of faint stars), faint nebula tints and star dust everywhere else.
+// Painted once at three-quarter resolution into the cached background, so it costs nothing per frame.
+function buildSkyDetail(L, k) {
+  const A = L.A, rng = mulberry32(73), kk = k * 0.75;
+  const D = makeView(0, 0, A, 1, kk), N = makeView(0, 0, A, 1, kk);
+  const nearMoon = (x, y, r) => Math.hypot(x - L.moon.x, y - L.moon.y) < L.moon.r + r;
+  let g = D.g;
+  for (let i = 0; i < 16 + A * 12; i++) {
+    const x = rng() * A, y = 0.22 + rng() * 0.8, rx = 0.05 + rng() * 0.16, ry = rx * (0.3 + rng() * 0.35);
+    const pth = smoothPath(D, scallop(rng, x, y, rx, ry, { bumps: 9 + ((rng() * 6) | 0), h: 0.16 }));
+    const dark = rng() < 0.6;
+    g.fillStyle = dark ? 'rgba(26,60,150,0.055)' : 'rgba(255,255,255,0.05)'; g.fill(pth);
+    g.lineWidth = Math.max(1, kk * 0.0016); g.strokeStyle = dark ? 'rgba(24,54,140,0.075)' : 'rgba(40,80,170,0.06)'; g.stroke(pth);
+  }
+  const streak = new Path2D();
+  for (let i = 0; i < 80 + A * 60; i++) {
+    const x = rng() * A, y = 0.45 + Math.pow(rng(), 0.7) * 0.55, len = (0.04 + rng() * 0.16) * kk;
+    let px = D.X(x), py = D.Y(y);
+    streak.moveTo(px, py);
+    for (let j = 1; j <= 6; j++) { px += len / 6; py += (rng() - 0.5) * kk * 0.002; if (rng() < 0.18) streak.moveTo(px, py); else streak.lineTo(px, py); }
+  }
+  g.lineCap = 'round'; g.strokeStyle = 'rgba(22,58,150,0.05)'; g.lineWidth = Math.max(1.2, kk * 0.003); g.stroke(streak);
+  // cirrus: soft strands, each brushed three times (wide and faint → narrow and brighter) so it reads as vapour
+  const wisp = new Path2D(), hair = new Path2D();
+  let groups = 0;
+  for (let tries = 0; groups < 3 + Math.round(A * 2) && tries < 40; tries++) {
+    const cx = rng() * A, cy = 0.78 + rng() * 0.18, len = 0.1 + rng() * 0.16, bend = (rng() - 0.5) * 0.03;
+    if (nearMoon(cx + len * 0.5, cy, 0.05)) continue;
+    groups++;
+    for (let line = 0, nl = 3 + ((rng() * 4) | 0); line < nl; line++) {
+      const x0 = cx + (rng() - 0.5) * 0.05, y0 = cy + (rng() - 0.5) * 0.02, l2 = len * (0.5 + rng() * 0.5);
+      const x1 = x0 + l2, y1 = y0 + bend + (rng() - 0.5) * 0.008, mx = (x0 + x1) / 2, my = (y0 + y1) / 2 + 0.006 + rng() * 0.008;
+      wisp.moveTo(D.X(x0), D.Y(y0)); wisp.quadraticCurveTo(D.X(mx), D.Y(my), D.X(x1), D.Y(y1));
+      for (let f = 0; f < 4; f++) {      // wind-combed hairs trailing off the strand
+        const t = 0.15 + rng() * 0.8, fx = (1 - t) * (1 - t) * x0 + 2 * (1 - t) * t * mx + t * t * x1, fy = (1 - t) * (1 - t) * y0 + 2 * (1 - t) * t * my + t * t * y1;
+        const fl = 0.008 + rng() * 0.014;
+        hair.moveTo(D.X(fx), D.Y(fy)); hair.quadraticCurveTo(D.X(fx - fl * 0.5), D.Y(fy - fl * 0.12), D.X(fx - fl), D.Y(fy - fl * 0.42));
+      }
+    }
+  }
+  for (const [wd, al] of [[0.013, 0.05], [0.007, 0.08], [0.0028, 0.16]]) { g.lineWidth = kk * wd; g.strokeStyle = `rgba(255,255,255,${al})`; g.stroke(wisp); }
+  for (const [wd, al] of [[0.004, 0.05], [0.0014, 0.12]]) { g.lineWidth = kk * wd; g.strokeStyle = `rgba(255,255,255,${al})`; g.stroke(hair); }
+
+  // ---- night
+  g = N.g;
+  const glow = (V, x, y, r, c0, c1) => {
+    const X = V.X(x), Y = V.Y(y), R = r * V.k, rg = V.g.createRadialGradient(X, Y, 0, X, Y, R);
+    rg.addColorStop(0, c0); rg.addColorStop(1, c1);
+    V.g.fillStyle = rg; V.g.fillRect(X - R, Y - R, R * 2, R * 2);
+  };
+  for (let i = 0; i < 16; i++) {          // faint nebula tints scattered over the sky
+    const x = rng() * A, y = 0.3 + rng() * 0.7, r = 0.08 + rng() * 0.18, t = (rng() * 3) | 0;
+    glow(N, x, y, r, ['rgba(120,90,200,0.045)', 'rgba(60,140,170,0.04)', 'rgba(200,120,170,0.03)'][t], 'rgba(0,0,0,0)');
+  }
+  // the Milky Way: a band rising beside the moon, clear of the big cloud bank and the tree
+  const P0 = L.landscape ? [A * 0.3, 0.36] : [A * -0.02, 0.58], P1 = L.landscape ? [A * 0.47, 1.08] : [A * 0.42, 1.08];
+  const dx = P1[0] - P0[0], dy = P1[1] - P0[1], dl = Math.hypot(dx, dy), ux = dx / dl, uy = dy / dl, nx = -uy, ny = ux;
+  const bw = L.landscape ? 0.1 : 0.075;
+  const at = (t, off) => {                 // a point on the band: t along it, off across it (in half-widths)
+    const w = bw * (0.75 + 0.35 * Math.sin(t * 7.3 + 1.1)), m = 0.02 * Math.sin(t * 4.7 + 0.4);
+    return [P0[0] + dx * t + nx * (off * w + m), P0[1] + dy * t + ny * (off * w + m)];
+  };
+  // brightest between the cloud bank and the moon, fading out low down toward the horizon haze
+  const lum = (t) => smoothstep(0.02, 0.4, t) * (0.65 + 0.35 * Math.sin(Math.PI * Math.min(1, t * 1.15)));
+  const gauss = () => (rng() + rng() + rng() - 1.5) * 0.8;
+  const rgba = (c, a) => `rgba(${c},${a.toFixed(3)})`;
+  for (let i = 0; i < 52; i++) {           // its broad glow
+    const t = rng(), [x, y] = at(t, gauss() * 0.7);
+    glow(N, x, y, bw * (0.6 + rng() * 0.8), rgba('160,180,255', 0.08 * lum(t)), rgba('160,180,255', 0));
+  }
+  for (let i = 0; i < 34; i++) {           // brighter clumps, a few of them warm
+    const t = rng(), [x, y] = at(t, gauss() * 0.5), c = rng() < 0.3 ? '255,226,196' : '225,230,255';
+    glow(N, x, y, bw * (0.15 + rng() * 0.3), rgba(c, 0.1 * lum(t)), rgba(c, 0));
+  }
+  const rift = new Path2D();
+  for (let i = 0; i < 16; i++) {           // the dark dust rift, stretched along the band, a little off its centre
+    const t = 0.15 + rng() * 0.8, [x, y] = at(t, 0.25 + gauss() * 0.3), rx = 0.012 + rng() * 0.035, ry = 0.003 + rng() * 0.006;
+    const pts = scallop(rng, 0, 0, rx, ry, { bumps: 7, h: 0.3 }).map(([px, py]) => [x + px * ux - py * uy, y + px * uy + py * ux]);
+    rift.addPath(smoothPath(N, pts));
+  }
+  g.fillStyle = 'rgba(6,10,30,0.2)'; g.fill(rift);
+  const dust = [new Path2D(), new Path2D(), new Path2D()], dr = Math.max(0.45, kk * 0.0005);
+  const dot = (P, x, y, r) => { const X = N.X(x), Y = N.Y(y); P.moveTo(X + r, Y); P.arc(X, Y, r, 0, 6.283); };
+  const nBand = Math.round(3400 * Math.min(1, kk / 800));
+  for (let i = 0; i < nBand; i++) {
+    const t = rng();
+    if (rng() > lum(t) + 0.1) continue;
+    const [x, y] = at(t, gauss() * 1.1);
+    dot(dust[(rng() * 3) | 0], x, y, dr * (0.45 + rng() * 0.9));
+  }
+  for (let i = 0; i < 700; i++) dot(dust[(rng() * 3) | 0], rng() * A, 0.2 + rng() * 0.8, dr * (0.4 + rng() * 0.6));
+  g.fillStyle = 'rgba(235,240,255,0.8)'; g.fill(dust[0]);
+  g.fillStyle = 'rgba(190,210,255,0.65)'; g.fill(dust[1]);
+  g.fillStyle = 'rgba(255,230,200,0.6)'; g.fill(dust[2]);
+  const bright = new Path2D();
+  for (let i = 0; i < 14; i++) {           // a few brighter stars caught in the band
+    const t = 0.2 + rng() * 0.8, [x, y] = at(t, gauss() * 1.3);
+    glow(N, x, y, 0.003 + rng() * 0.003, 'rgba(240,244,255,0.45)', 'rgba(240,244,255,0)');
+    dot(bright, x, y, dr * (1.2 + rng() * 0.8));
+  }
+  g.fillStyle = 'rgba(250,252,255,0.95)'; g.fill(bright);
+  return { day: D.c, night: N.c, rect: D.rect };
+}
+
 /* ------------------------------ particle atlas ------------------------------ */
-// 4 × 2 cells of 128 px: 0 petal front · 1 petal back · 2 firefly glow · 3–5 steam puffs
+// 8 × 4 cells of 128 px.
+//  row 0:  0 petal front · 1 petal back · 2 firefly glow · 3–5 steam puffs · 6–7 far bird (wings up, down)
+//  row 1:  8–14  robin:      idle · peck · crouch · wings up · wings down · wings spread · asleep
+//  row 2: 16–22  white-eye:  the same seven poses
+//  row 3: 24–25 ant (two strides) · 26 ladybird · 27 ladybird, wings open · 28 beetle
+const ATLAS_COLS = 8, ATLAS_ROWS = 4;
+const BIRD_POSES = ['idle', 'peck', 'crouch', 'up', 'down', 'spread', 'sleep'];
+const BIRD_PALS = [
+  { back: '#87603f', breast: '#ee7b37', belly: '#f6e9d2', wing: '#6f4f30', far: '#4f3720', edge: '#c49466', beak: '#3a2a22', leg: '#4e352a', ring: null },   // robin
+  { back: '#97b13a', breast: '#f3d53c', belly: '#f2f2de', wing: '#79932f', far: '#58701f', edge: '#d3e384', beak: '#3a3330', leg: '#5c5248', ring: '#ffffff' }, // white-eye
+];
+
+/* A small songbird, side on and facing right, in a 128 px cell centred on (0, 0) with its feet at y = +34.
+   Ink silhouette first (a thick stroke the fills then cover), so only the outer contour stays inked. */
+function paintSongbird(g, pose, Pl) {
+  const INK = '#2a2030';
+  const fly = pose === 'up' || pose === 'down', sleep = pose === 'sleep', peck = pose === 'peck', crouch = pose === 'crouch', spread = pose === 'spread';
+  const tilt = fly ? -0.06 : sleep ? -0.14 : peck ? -0.12 : spread ? -0.6 : crouch ? -0.28 : -0.42;
+  const bx = fly ? -2 : -4, by = fly ? 2 : crouch ? 14 : sleep ? 13 : spread ? 8 : 10;
+  const rx = sleep ? 25 : fly ? 27 : 26, ry = sleep ? 20 : fly ? 14 : 17;
+  const ct = Math.cos(tilt), st = Math.sin(tilt);
+  const at = (d, q = 0) => [bx + ct * d - st * q, by + st * d + ct * q];          // d along the body, q below its axis
+  const head = fly ? [24, -4, 11.5] : peck ? [25, 7, 12] : crouch ? [16, -3, 12.5] : spread ? [10, -17, 12.5] : sleep ? [11, -4, 12] : [15, -12, 12.5];
+  const body = () => { g.beginPath(); g.ellipse(bx, by, rx, ry, tilt, 0, 6.283); };
+  const headP = () => { g.beginPath(); g.arc(head[0], head[1], head[2], 0, 6.283); };
+  g.lineJoin = 'round'; g.lineCap = 'round';
+  const wing = (pts, fill, feathers) => {             // pts: root, leading control, tip, trailing control, back
+    g.beginPath(); g.moveTo(pts[0][0], pts[0][1]);
+    g.quadraticCurveTo(pts[1][0], pts[1][1], pts[2][0], pts[2][1]);
+    g.quadraticCurveTo(pts[3][0], pts[3][1], pts[4][0], pts[4][1]);
+    g.closePath();
+    g.fillStyle = fill; g.fill(); g.lineWidth = 2.6; g.strokeStyle = INK; g.stroke();
+    if (feathers) {
+      g.beginPath();
+      for (let i = 1; i <= 3; i++) {
+        const t = i / 4, u = 1 - t;
+        const x = u * u * pts[2][0] + 2 * u * t * pts[3][0] + t * t * pts[4][0], y = u * u * pts[2][1] + 2 * u * t * pts[3][1] + t * t * pts[4][1];
+        g.moveTo(x, y); g.lineTo(x + (pts[0][0] - x) * 0.35, y + (pts[0][1] - y) * 0.35);
+      }
+      g.lineWidth = 1.6; g.strokeStyle = 'rgba(42,32,48,0.7)'; g.stroke();
+      g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); g.quadraticCurveTo(pts[1][0], pts[1][1], pts[2][0], pts[2][1]);
+      g.lineWidth = 2; g.strokeStyle = Pl.edge; g.stroke();
+    }
+  };
+  // the far wing, behind the body
+  if (pose === 'up') wing([at(rx * 0.25, -ry * 0.4), [14, -36], [0, -48], [-26, -30], at(-rx * 0.55, -ry * 0.45)], Pl.far, false);
+  if (spread) wing([at(rx * 0.25, -ry * 0.5), [30, -36], [26, -52], [2, -40], at(-rx * 0.25, -ry * 0.6)], Pl.far, false);
+  // tail
+  {
+    const base = fly ? at(-rx * 0.9, -1) : at(-rx * 0.82, 1);
+    const dir = fly ? [-1, 0.06] : sleep ? [-0.75, 0.66] : [-ct * 0.97 - 0.2, -st + 0.25];
+    const dl = Math.hypot(dir[0], dir[1]), dx = dir[0] / dl, dy = dir[1] / dl, nx = -dy, ny = dx, L = sleep ? 18 : 23;
+    g.beginPath();
+    g.moveTo(base[0] + nx * 5, base[1] + ny * 5);
+    g.lineTo(base[0] + dx * L + nx * 7, base[1] + dy * L + ny * 7);
+    g.lineTo(base[0] + dx * (L - 3), base[1] + dy * (L - 3));
+    g.lineTo(base[0] + dx * L - nx * 7, base[1] + dy * L - ny * 7);
+    g.lineTo(base[0] - nx * 5, base[1] - ny * 5);
+    g.closePath();
+    g.fillStyle = Pl.wing; g.fill(); g.lineWidth = 2.6; g.strokeStyle = INK; g.stroke();
+  }
+  // legs
+  g.strokeStyle = Pl.leg; g.lineWidth = 2.4;
+  if (fly) { g.beginPath(); const a = at(-rx * 0.15, ry * 0.85), b = at(-rx * 0.55, ry * 0.95); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); }
+  else {
+    const hipA = at(-2, ry * 0.8), hipB = at(5, ry * 0.8);
+    g.beginPath();
+    if (crouch) { g.moveTo(hipA[0], hipA[1]); g.lineTo(-7, 30); g.lineTo(-3, 34); g.moveTo(hipB[0], hipB[1]); g.lineTo(1, 30); g.lineTo(5, 34); }
+    else { g.moveTo(hipA[0], hipA[1]); g.lineTo(-3, 34); g.moveTo(hipB[0], hipB[1]); g.lineTo(5, 34); }
+    g.moveTo(-9, 34); g.lineTo(2, 34); g.moveTo(-1, 34); g.lineTo(11, 33.5); g.moveTo(-3, 34); g.lineTo(-8, 36);
+    g.stroke();
+  }
+  // ink silhouette, then the fills over it
+  g.lineWidth = 5.2; g.strokeStyle = INK;
+  body(); g.stroke(); headP(); g.stroke();
+  g.fillStyle = Pl.back; body(); g.fill(); headP(); g.fill();
+  g.save(); body(); g.clip();
+  g.fillStyle = Pl.breast; g.beginPath(); { const c = at(rx * 0.5, ry * 0.3); g.ellipse(c[0], c[1], 16, 17, tilt, 0, 6.283); } g.fill();
+  g.fillStyle = Pl.belly; g.beginPath(); { const c = at(-rx * 0.05, ry * 0.85); g.ellipse(c[0], c[1], 18, 9, tilt, 0, 6.283); } g.fill();
+  const sh = g.createLinearGradient(0, by - ry, 0, by + ry);
+  sh.addColorStop(0, 'rgba(255,255,255,0.18)'); sh.addColorStop(0.45, 'rgba(255,255,255,0)'); sh.addColorStop(1, 'rgba(40,24,48,0.28)');
+  g.fillStyle = sh; g.fillRect(bx - 40, by - 40, 80, 80);
+  g.restore();
+  g.save(); headP(); g.clip();
+  g.fillStyle = Pl.breast; g.beginPath(); g.ellipse(head[0] + 5, head[1] + 8, 11, 9, 0, 0, 6.283); g.fill();
+  const hs = g.createLinearGradient(0, head[1] - head[2], 0, head[1] + head[2]);
+  hs.addColorStop(0, 'rgba(255,255,255,0.22)'); hs.addColorStop(0.5, 'rgba(255,255,255,0)'); hs.addColorStop(1, 'rgba(40,24,48,0.18)');
+  g.fillStyle = hs; g.fillRect(head[0] - 20, head[1] - 20, 40, 40);
+  g.restore();
+  // the near wing
+  if (pose === 'up') wing([at(rx * 0.3, -ry * 0.45), [4, -42], [-14, -52], [-36, -30], at(-rx * 0.65, -ry * 0.5)], Pl.wing, true);
+  else if (pose === 'down') wing([at(rx * 0.3, -ry * 0.2), [12, 26], [-4, 42], [-28, 22], at(-rx * 0.6, -ry * 0.05)], Pl.wing, true);
+  else if (spread) wing([at(rx * 0.32, -ry * 0.42), [20, -44], [8, -54], [-20, -36], at(-rx * 0.45, -ry * 0.5)], Pl.wing, true);
+  else wing([at(rx * 0.32, -ry * 0.3), at(-rx * 0.2, -ry * (sleep ? 1.2 : 1.05)), at(-rx * 1.22, -ry * 0.05), at(-rx * 0.45, ry * 0.42), at(rx * 0.32, -ry * 0.3)], Pl.wing, true);
+  // face: eye (or a sleeping lid), the white-eye's ring, the beak
+  const ex = head[0] + (peck ? 5 : 4), ey = head[1] - (peck ? 1 : 3);
+  if (sleep) {
+    g.beginPath(); g.arc(ex, ey + 1, 3.2, 0.2, Math.PI - 0.2); g.lineWidth = 2; g.strokeStyle = INK; g.stroke();
+  } else {
+    if (Pl.ring) { g.beginPath(); g.arc(ex, ey, 5, 0, 6.283); g.fillStyle = Pl.ring; g.fill(); }
+    g.beginPath(); g.arc(ex, ey, 3, 0, 6.283); g.fillStyle = '#16101a'; g.fill();
+    g.beginPath(); g.arc(ex + 1, ey - 1.1, 1.1, 0, 6.283); g.fillStyle = '#ffffff'; g.fill();
+  }
+  {
+    const r = head[2], a = peck ? 0.75 : sleep ? 0.55 : 0.05, len = sleep ? 7 : 10;
+    const ca = Math.cos(a), sa = Math.sin(a), ox = head[0] + ca * r * 0.82, oy = head[1] + sa * r * 0.82 + 1;
+    g.beginPath();                                  // base across the beak's direction, then the tip
+    g.moveTo(ox + sa * 3.8, oy - ca * 3.8);
+    g.lineTo(ox + ca * len, oy + sa * len);
+    g.lineTo(ox - sa * 3.8, oy + ca * 3.8);
+    g.closePath();
+    g.fillStyle = Pl.beak; g.fill(); g.lineWidth = 1.4; g.strokeStyle = INK; g.stroke();
+  }
+}
+
+/* bugs seen from above, heading up the cell (scene +y once uploaded), centred on (0, 0) */
+function paintAnt(g, stride) {
+  const INK = '#120c0a', RIM = 'rgba(255,228,196,0.6)';
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  const legs = new Path2D();
+  for (const sd of [1, -1]) {
+    const f = (sd > 0) === (stride === 0);          // tripod gait: the two sides alternate
+    const legsXY = f
+      ? [[5, -8, 16, -16, 21, -30], [5, -2, 18, -3, 28, 5], [5, 4, 15, 12, 22, 28]]
+      : [[5, -8, 17, -11, 25, -19], [5, -2, 18, -5, 28, -9], [5, 4, 16, 9, 26, 19]];
+    for (const [ax, ay, kx, ky, fx, fy] of legsXY) { legs.moveTo(ax * sd, ay); legs.lineTo(kx * sd, ky); legs.lineTo(fx * sd, fy); }
+    legs.moveTo(3 * sd, -27); legs.quadraticCurveTo(5 * sd, -37, 8 * sd, -39); legs.lineTo(14 * sd, -46);
+  }
+  const body = new Path2D();
+  for (const [x, y, rx, ry] of [[0, 26, 11, 15], [0, 10, 3.5, 3.5], [0, -2, 6, 10], [0, -20, 8, 8.5]]) { body.moveTo(x + rx, y); body.ellipse(x, y, rx, ry, 0, 0, 6.283); }
+  g.strokeStyle = RIM; g.lineWidth = 6.5; g.stroke(legs); g.lineWidth = 7; g.stroke(body);   // the pale rim first
+  g.strokeStyle = INK; g.lineWidth = 3.2; g.stroke(legs);
+  g.fillStyle = '#1d1411'; g.fill(body); g.lineWidth = 2; g.stroke(body);
+  g.fillStyle = 'rgba(170,120,90,0.6)';
+  for (const [x, y, rx, ry] of [[-3.5, 20, 3.5, 6], [-2, -5, 2, 4], [-3, -23, 2.6, 2.8]]) { g.beginPath(); g.ellipse(x, y, rx, ry, -0.3, 0, 6.283); g.fill(); }
+}
+function paintLadybird(g, open) {
+  const INK = '#140c0c';
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.strokeStyle = INK; g.lineWidth = 3;
+  g.beginPath();
+  for (const sd of [1, -1]) for (const [a, b, c, d] of [[24, -10, 33, -17], [28, 4, 38, 4], [24, 18, 32, 27]]) { g.moveTo(a * sd, b); g.lineTo(c * sd, d); }
+  g.stroke();
+  if (open) {                                       // the gauzy flight wings unfold from under the shell
+    for (const sd of [1, -1]) {
+      g.beginPath(); g.ellipse(sd * 22, 22, 14, 30, sd * -0.5, 0, 6.283);
+      g.fillStyle = 'rgba(232,238,244,0.78)'; g.fill(); g.lineWidth = 1.5; g.strokeStyle = 'rgba(90,100,120,0.7)'; g.stroke();
+    }
+    g.beginPath(); g.ellipse(0, 12, 13, 22, 0, 0, 6.283); g.fillStyle = '#1a1010'; g.fill();
+  }
+  const shell = (sd) => {                           // one wing case, a half disc; open, it swings out from the front
+    g.save();
+    if (open) { g.translate(sd * 3, -12); g.rotate(-sd * 0.6); g.translate(-sd * 3, 12); }
+    g.beginPath(); g.moveTo(0, -24); g.arc(0, 6, 30, -Math.PI / 2, Math.PI / 2, sd < 0); g.closePath();
+    const gr = g.createRadialGradient(-10, -6, 2, 0, 6, 34);
+    gr.addColorStop(0, '#f2654c'); gr.addColorStop(0.55, '#d8352a'); gr.addColorStop(1, '#9c2119');
+    g.fillStyle = gr; g.fill(); g.lineWidth = 2.4; g.strokeStyle = INK; g.stroke();
+    g.fillStyle = INK;
+    for (const [x, y, r] of [[14, -2, 5.5], [18, 14, 6], [9, 26, 5]]) { g.beginPath(); g.arc(x * sd, y, r, 0, 6.283); g.fill(); }
+    g.restore();
+  };
+  if (!open) { g.beginPath(); g.arc(0, 6, 31, 0, 6.283); g.lineWidth = 6; g.strokeStyle = 'rgba(255,236,214,0.55)'; g.stroke(); }
+  shell(1); shell(-1);
+  if (!open) { g.beginPath(); g.arc(0, -10, 5.5, 0, 6.283); g.fillStyle = INK; g.fill(); }
+  g.beginPath(); g.ellipse(0, -22, 19, 11, 0, Math.PI, 0); g.closePath(); g.fillStyle = '#18100f'; g.fill();
+  g.fillStyle = '#f4efe6';
+  for (const sd of [1, -1]) { g.beginPath(); g.ellipse(sd * 10, -25, 5, 3.6, 0, 0, 6.283); g.fill(); }
+  g.beginPath(); g.ellipse(0, -33, 8, 5.5, 0, 0, 6.283); g.fillStyle = '#18100f'; g.fill();
+  if (!open) { g.beginPath(); g.arc(-12, -4, 7, Math.PI * 1.05, Math.PI * 1.6); g.lineWidth = 3; g.strokeStyle = 'rgba(255,255,255,0.55)'; g.stroke(); }
+}
+function paintBeetle(g) {
+  const INK = '#0c1414';
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.strokeStyle = INK; g.lineWidth = 3;
+  g.beginPath();
+  for (const sd of [1, -1]) {
+    for (const [a, b, c, d, e, f] of [[12, -22, 24, -30, 28, -42], [16, -4, 30, -2, 36, 8], [14, 14, 26, 26, 30, 40]]) { g.moveTo(a * sd, b); g.lineTo(c * sd, d); g.lineTo(e * sd, f); }
+    g.moveTo(4 * sd, -40); g.quadraticCurveTo(10 * sd, -52, 18 * sd, -56);
+  }
+  g.stroke();
+  const shell = (x, y, rx, ry) => {
+    g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, 6.283);
+    const gr = g.createLinearGradient(-rx, y - ry, rx, y + ry);
+    gr.addColorStop(0, '#5cc28a'); gr.addColorStop(0.45, '#23885e'); gr.addColorStop(1, '#0f3d36');
+    g.fillStyle = gr; g.fill(); g.lineWidth = 2.4; g.strokeStyle = INK; g.stroke();
+  };
+  g.beginPath(); g.ellipse(0, 10, 23, 32, 0, 0, 6.283); g.moveTo(17, -24); g.ellipse(0, -24, 17, 11, 0, 0, 6.283);
+  g.lineWidth = 6; g.strokeStyle = 'rgba(255,240,200,0.5)'; g.stroke();
+  shell(0, 10, 21, 30); shell(0, -24, 16, 10);
+  g.beginPath(); g.ellipse(0, -37, 9, 7, 0, 0, 6.283); g.fillStyle = '#10201f'; g.fill(); g.lineWidth = 2; g.stroke();
+  g.beginPath(); g.moveTo(0, -18); g.lineTo(0, 39); g.lineWidth = 2; g.strokeStyle = INK; g.stroke();
+  g.beginPath(); g.moveTo(-12, -8); g.quadraticCurveTo(-15, 10, -9, 30); g.lineWidth = 3.5; g.strokeStyle = 'rgba(230,255,190,0.6)'; g.stroke();
+  g.beginPath(); g.moveTo(-9, -27); g.lineTo(-3, -30); g.lineWidth = 2.5; g.stroke();
+}
+
 function buildAtlas() {
   const C = 128, c = document.createElement('canvas');
-  c.width = C * 4; c.height = C * 2;
+  c.width = C * ATLAS_COLS; c.height = C * ATLAS_ROWS;
   const g = c.getContext('2d');
-  const petal = (ox, fill0, fill1, edge) => {
-    g.save();
-    g.translate(ox + C / 2, C / 2);
+  const cell = (i, fn) => { g.save(); g.translate((i % ATLAS_COLS) * C + C / 2, Math.floor(i / ATLAS_COLS) * C + C / 2); fn(); g.restore(); };
+  const petal = (i, fill0, fill1, edge) => cell(i, () => {
     const s = C * 0.36;
     g.beginPath();
     g.moveTo(-s, 0);
@@ -1786,19 +2264,39 @@ function buildAtlas() {
     g.fillStyle = gr; g.fill();
     g.lineWidth = 3; g.strokeStyle = edge; g.stroke();
     g.beginPath(); g.moveTo(-s * 0.85, 0); g.quadraticCurveTo(0, -s * 0.05, s * 0.6, 0); g.lineWidth = 2.2; g.strokeStyle = 'rgba(160,140,200,0.35)'; g.stroke();
-    g.restore();
-  };
+  });
   petal(0, '#ece6f6', '#fffefa', 'rgba(120,98,150,0.55)');
-  petal(C, '#cbc3e6', '#dcd7f0', 'rgba(100,84,140,0.6)');
-  const fg = g.createRadialGradient(C * 2.5, C / 2, 0, C * 2.5, C / 2, C / 2);
-  fg.addColorStop(0, 'rgba(240,255,180,1)'); fg.addColorStop(0.16, 'rgba(214,246,130,0.7)'); fg.addColorStop(0.45, 'rgba(170,226,96,0.16)'); fg.addColorStop(1, 'rgba(160,220,90,0)');
-  g.fillStyle = fg; g.fillRect(C * 2, 0, C, C);
+  petal(1, '#cbc3e6', '#dcd7f0', 'rgba(100,84,140,0.6)');
+  cell(2, () => {
+    const fg = g.createRadialGradient(0, 0, 0, 0, 0, C / 2);
+    fg.addColorStop(0, 'rgba(240,255,180,1)'); fg.addColorStop(0.16, 'rgba(214,246,130,0.7)'); fg.addColorStop(0.45, 'rgba(170,226,96,0.16)'); fg.addColorStop(1, 'rgba(160,220,90,0)');
+    g.fillStyle = fg; g.fillRect(-C / 2, -C / 2, C, C);
+  });
+  const farBird = (i, up) => cell(i, () => {
+    const s = C * 0.4, tip = up ? -0.46 : 0.34, mid = up ? -0.22 : 0.4;
+    g.fillStyle = '#2a2937';
+    g.beginPath();
+    g.moveTo(-s, tip * s);
+    g.quadraticCurveTo(-s * 0.48, mid * s - s * 0.1, -s * 0.07, 0);
+    g.lineTo(s * 0.07, 0);
+    g.quadraticCurveTo(s * 0.48, mid * s - s * 0.1, s, tip * s);
+    g.quadraticCurveTo(s * 0.44, mid * s + s * 0.06, s * 0.06, s * 0.11);
+    g.lineTo(-s * 0.06, s * 0.11);
+    g.quadraticCurveTo(-s * 0.44, mid * s + s * 0.06, -s, tip * s);
+    g.fill();
+    g.beginPath(); g.ellipse(0, s * 0.07, s * 0.11, s * 0.065, 0, 0, 6.283); g.fill();
+  });
+  farBird(6, true); farBird(7, false);
   const rng = mulberry32(808);
   for (let i = 0; i < 3; i++) {
-    const cx = ((3 + i) % 4) * C, cy = ((3 + i) >> 2) * C;
+    const n = 3 + i, cx = (n % ATLAS_COLS) * C, cy = Math.floor(n / ATLAS_COLS) * C;
     const V = { g, k: C, X: (x) => cx + x * C, Y: (y) => cy + (1 - y) * C };
     paintMass(V, rng, { x: 0.5, y: 0.48, rx: 0.34 - i * 0.02, ry: 0.29 + i * 0.015 }, PAL.puff, { flat: 0.25, hatch: 0.6, ink: 2.2, bumps: 7 + i });
   }
+  BIRD_PALS.forEach((pl, k) => BIRD_POSES.forEach((pose, j) => cell(8 + k * 8 + j, () => paintSongbird(g, pose, pl))));
+  cell(24, () => paintAnt(g, 0)); cell(25, () => paintAnt(g, 1));
+  cell(26, () => paintLadybird(g, false)); cell(27, () => paintLadybird(g, true));
+  cell(28, () => paintBeetle(g));
   return c;
 }
 
@@ -1811,7 +2309,15 @@ function buildAtlas() {
 
 const TREE_COLORS = { dark: '#2a1810', base: '#4c2c1c', mid: '#6f4129', hi: '#a9653c', rim: '#d39363', ink: '#1f120c' };
 
+/* Painted in steps (a generator) so the page can breathe between them while it opens; buildTree() runs
+   all the steps at once. */
 function buildTree(opt) {
+  const it = buildTreeSteps(opt);
+  let r;
+  while (!(r = it.next()).done);
+  return r.value;
+}
+function* buildTreeSteps(opt) {
   const rng = mulberry32(opt.seed);
   const s = opt.s;
   const segs = [];
@@ -1979,6 +2485,40 @@ function buildTree(opt) {
       }
       g.strokeStyle = 'rgba(25,14,9,0.78)'; g.lineCap = 'round'; g.lineWidth = Math.max(1, wpx * 0.05);
       g.stroke(bark);
+      // long cracks, a knot or two, lichen
+      const cracks = new Path2D(), knots = new Path2D(), knotHi = new Path2D(), lichen = new Path2D();
+      for (let i = 0; i < Math.floor(lenPx / 40); i++) {
+        let t = 0.1 + rng() * 0.8, side = (rng() * 2 - 1) * 0.5;
+        const pts = [];
+        for (let j = 0; j < 5; j++, t += 0.025 + rng() * 0.02) {
+          const uu = 1 - t, x = uu * uu * o.x0 + 2 * uu * t * o.cx + t * t * o.x1, y = uu * uu * o.y0 + 2 * uu * t * o.cy + t * t * o.y1;
+          let dx = 2 * uu * (o.cx - o.x0) + 2 * t * (o.x1 - o.cx), dy = 2 * uu * (o.cy - o.y0) + 2 * t * (o.y1 - o.cy);
+          const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
+          const w = (o.w0 + (o.w1 - o.w0) * t) / 2;
+          side += (rng() - 0.5) * 0.12;
+          pts.push([x - dy * side * w, y + dx * side * w]);
+        }
+        cracks.moveTo(PX(pts[0][0]), PY(pts[0][1]));
+        for (const q of pts) cracks.lineTo(PX(q[0]), PY(q[1]));
+      }
+      for (let i = 0; i < Math.min(3, Math.floor(lenPx / 90)); i++) {
+        const t = 0.15 + rng() * 0.7, uu = 1 - t;
+        const x = uu * uu * o.x0 + 2 * uu * t * o.cx + t * t * o.x1, y = uu * uu * o.y0 + 2 * uu * t * o.cy + t * t * o.y1;
+        const kw = (o.w0 + (o.w1 - o.w0) * t) * k * (0.12 + rng() * 0.08), off = (rng() - 0.5) * (o.w0 + (o.w1 - o.w0) * t) * k * 0.5;
+        const ang = Math.atan2(-(o.y1 - o.y0), o.x1 - o.x0);
+        knotHi.moveTo(PX(x) + off + kw * 1.35, PY(y)); knotHi.ellipse(PX(x) + off, PY(y), kw * 1.35, kw * 0.75, ang, 0, 6.283);
+        knots.moveTo(PX(x) + off + kw, PY(y)); knots.ellipse(PX(x) + off, PY(y), kw, kw * 0.5, ang, 0, 6.283);
+      }
+      for (let i = 0; i < Math.floor(lenPx / 6); i++) {
+        const t = rng() * (o.depth === 0 ? 0.6 : 0.4), uu = 1 - t;
+        const x = uu * uu * o.x0 + 2 * uu * t * o.cx + t * t * o.x1, y = uu * uu * o.y0 + 2 * uu * t * o.cy + t * t * o.y1;
+        const w = (o.w0 + (o.w1 - o.w0) * t) / 2, off = (rng() * 2 - 1) * w * 0.8, rr = Math.max(0.5, wpx * (0.008 + rng() * 0.012));
+        lichen.moveTo(PX(x + off) + rr, PY(y)); lichen.arc(PX(x + off), PY(y + (rng() - 0.5) * w), rr, 0, 6.283);
+      }
+      g.strokeStyle = 'rgba(20,11,7,0.85)'; g.lineWidth = Math.max(0.8, wpx * 0.035); g.stroke(cracks);
+      g.fillStyle = 'rgba(200,140,90,0.55)'; g.fill(knotHi);
+      g.fillStyle = TREE_COLORS.ink; g.fill(knots);
+      g.fillStyle = 'rgba(150,170,140,0.55)'; g.fill(lichen);
     }
     const iw = Math.max(0.8, Math.min(2.4, wpx * 0.075));
     line(left, iw); line(right, iw);
@@ -1986,38 +2526,48 @@ function buildTree(opt) {
 
   // root flare (inked)
   const flare = new Path2D();
+  // (the trunk leans left, so the flare meets it a little left of centre: no corner may poke out beside it)
   flare.moveTo(PX(-0.078 * s), PY(-0.02 * s));
-  flare.bezierCurveTo(PX(-0.04 * s), PY(-0.005 * s), PX(-0.034 * s), PY(0.02 * s), PX(-0.032 * s), PY(0.06 * s));
-  flare.lineTo(PX(0.03 * s), PY(0.06 * s));
-  flare.bezierCurveTo(PX(0.032 * s), PY(0.02 * s), PX(0.04 * s), PY(-0.005 * s), PX(0.078 * s), PY(-0.02 * s));
+  flare.bezierCurveTo(PX(-0.044 * s), PY(-0.005 * s), PX(-0.031 * s), PY(0.02 * s), PX(-0.03 * s), PY(0.06 * s));
+  flare.lineTo(PX(0.014 * s), PY(0.06 * s));
+  flare.bezierCurveTo(PX(0.02 * s), PY(0.02 * s), PX(0.036 * s), PY(-0.005 * s), PX(0.078 * s), PY(-0.02 * s));
   flare.lineTo(PX(0.07 * s), PY(-0.06 * s)); flare.lineTo(PX(-0.07 * s), PY(-0.06 * s));
   flare.closePath();
   g.fillStyle = TREE_COLORS.base; g.fill(flare);
   g.lineWidth = Math.max(1, k * 0.0016 * s); g.strokeStyle = TREE_COLORS.ink; g.stroke(flare);
 
-  const fr = 0.0046 * s;
+  const fr = 0.0033 * s;
   const paintBlossom = (m, back) => {
     const pal = back ? PAL.blossomBack : PAL.blossom;
     const outline = paintClumpMass(V, rng, m, pal, {
       flat: 0.22, h: 0.18, hatch: back ? 0.5 : 0.8, breaks: 0.22, clump: m.small ? 0.42 : 0.27,
-      flowers: fr * (back ? 0.85 : 1), ink: 0.85, lift: back ? 0.62 : 0.95, maxFlowers: back ? 70 : 130,
+      flowers: fr * (back ? 0.85 : 1), flowersPerClump: 5, ink: 0.85, lift: back ? 0.62 : 0.95, maxFlowers: back ? 100 : 170,
+      stipple: back ? 0.8 : 0.5,
     });
-    if (!back && !m.small) leafTicks(V, rng, outline, 2 + ((rng() * 4) | 0), 0.011 * s);
+    edgeBlossoms(V, rng, outline, m, fr * (back ? 0.85 : 1), m.small ? 3 : back ? 5 : 9);
+    if (!back && !m.small) leafTicks(V, rng, outline, 3 + ((rng() * 4) | 0), 0.009 * s);
   };
   const back = masses.filter(m => m.z < 0.36).sort((a, b) => b.y - a.y);
   const front = masses.filter(m => m.z >= 0.36).sort((a, b) => b.y - a.y);
   for (const m of back) paintBlossom(m, true);
+  yield;
   segs.sort((a, b) => b.w0 - a.w0);
   for (const o of segs) drawBranch(o);
-  for (const m of front) paintBlossom(m, false);
+  yield;
+  const half = front.length >> 1;
+  for (let i = 0; i < front.length; i++) { paintBlossom(front[i], false); if (i === half) yield; }
   grainOver(V, 0.5);
 
+  const curve = (o) => ({ x0: o.x0, y0: o.y0, cx: o.cx, cy: o.cy, x1: o.x1, y1: o.y1, w0: o.w0, w1: o.w1, depth: o.depth });
   return {
     canvas: V.c,
     rect: V.rect,                                    // tree units (relative to the base)
     pivotUv: [(0 - V.rect[0]) / V.rect[2], (0 - V.rect[1]) / V.rect[3]],
     clusters: front.map(m => [m.x, m.y, m.rx]),
     env,
+    // the painted geometry, for whatever lives on the tree: branches (quadratic curves with their widths,
+    // the trunk first) and the front blossom masses in the order they were painted (later ones cover earlier)
+    geo: { trunk: curve(trunk), branches: segs.filter(o => o !== trunk && o.w0 > 0.006 * s).map(curve), front: front.map(m => ({ x: m.x, y: m.y, rx: m.rx, ry: m.ry })) },
   };
 }
 
@@ -2212,15 +2762,15 @@ const Boy = (() => {
     top.push(`<g transform="translate(${f(Nt[0])} ${f(Nt[1])}) rotate(${headTilt}) scale(1.13)"><g class="boy__head">${head(defs)}</g></g>`);
 
     /* ---------- grass in front, so he sits in it ---------- */
-    const tufts = [[-30, 30, 7], [40, 26, 6], [150, 22, 5], [276, 30, 7], [330, 22, 5], [-190, 26, 6], [-300, 28, 7], [-380, 24, 6], [-430, 20, 5]];
+    const tufts = [[-30, 20, 10], [40, 17, 8], [150, 15, 7], [276, 20, 10], [330, 15, 7], [-190, 17, 8], [-300, 18, 10], [-380, 16, 8], [-430, 13, 7]];
     let g = '';
     let seed = 3;
     const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
     for (const [x, h, n] of tufts) {
       for (let i = 0; i < n; i++) {
-        const bx = x + (rnd() - 0.5) * 34, bh = h * (0.55 + rnd() * 0.6), lean2 = -6 - rnd() * 12, w = 3 + rnd() * 3;
+        const bx = x + (rnd() - 0.5) * 34, bh = h * (0.55 + rnd() * 0.6), lean2 = 4 + rnd() * 8, w = 2 + rnd() * 2;
         const col = rnd() < 0.35 ? C.grassHi : rnd() < 0.5 ? C.grass : C.grassD;
-        const inked = col === C.grassD ? ` stroke="#264a24" stroke-width="1.2" stroke-linejoin="round"` : '';
+        const inked = col === C.grassD ? ` stroke="#264a24" stroke-width="0.9" stroke-linejoin="round"` : '';
         g += `<path d="M${f(bx - w)},3Q${f(bx + lean2 * 0.4)},${f(-bh * 0.6)} ${f(bx + lean2)},${f(-bh)}Q${f(bx + lean2 * 0.3 + w * 0.3)},${f(-bh * 0.5)} ${f(bx + w)},3Z" fill="${col}"${inked}/>`;
       }
     }
@@ -2362,45 +2912,69 @@ ${body}
 
 /* ---- fx.js ---- */
 /* =====================================================================
-   fx.js — blossom petals (day & night), fireflies (night) and the engine's
-   steam, simulated in scene units and drawn by the GPU as instanced sprites.
+   fx.js — blossom petals (day & night), fireflies (night), the engine's steam, a flock of birds now
+   and then (by day), and the breeze under the title: tapered ribbons of air combed left → right.
+   Particles are simulated in scene units and drawn by the GPU as instanced sprites.
    Instance layout (8 floats): x, y, size, rotation, alpha, atlas cell, flipY, mode.
+   The wind blows left → right everywhere: grass, petals, steam and the breeze agree.
    ===================================================================== */
 const FX = {
   init() {
-    this.petals = []; this.flies = []; this.steam = [];
+    this.petals = []; this.flies = []; this.steam = []; this.ribbons = []; this.birds = [];
     this.bufP = new Float32Array(256 * 8);
     this.bufF = new Float32Array(64 * 8);
     this.bufS = new Float32Array(256 * 8);
+    this.bufB = new Float32Array(32 * 8);
+    this.bufW = new Float32Array(2048 * 4);
+    this.strips = [];
     this.pv = [0, 0]; this.pp = null;
     this.steamAcc = 0; this.puffNo = 0;
+    this.nextGust = 0.3; this.nextFlock = 6 + Math.random() * 8;
   },
   resize(L) {
     this.L = L;
     const [bx, by] = L.treeBase || [L.trunkX, 0.1];
     this.src = (L.tree ? L.tree.clusters : []).filter(c => c[1] > 0.12 * L.treeS).map(([x, y, r]) => [bx + x, by + y, r]);
-    const n = Math.round(Math.min(44, 14 + L.A * 15));
     this.petals = [];
+    const n = Math.round(Math.min(36, 12 + L.A * 13));
     for (let i = 0; i < n; i++) this.petals.push(this.spawn(true));
+    const nb = L.breeze ? (L.landscape ? 11 : 6) : 0;
+    for (let i = 0; i < nb; i++) this.petals.push(this.spawnBreeze(true));
     this.flies = [];
     for (let i = 0; i < 16; i++) this.flies.push(this.spawnFly());
-    this.steam = [];
+    this.steam = []; this.ribbons = []; this.birds = [];
+    this.nextGust = 0.3;
   },
   spawn(initial) {
     const s = this.src[(Math.random() * this.src.length) | 0] || [this.L.A * 0.8, 0.5, 0.01];
     const p = {
       x: s[0] + (Math.random() - 0.5) * s[2] * 1.6, y: s[1] + (Math.random() - 0.7) * s[2],
-      vx: -(0.011 + Math.random() * 0.022), vy: -(0.009 + Math.random() * 0.016),
+      vx: 0.004 + Math.random() * 0.014, vy: -(0.009 + Math.random() * 0.016),
       rot: Math.random() * 6.283, vr: (Math.random() - 0.5) * 2.4,
       flip: Math.random() * 6.283, vf: 1.6 + Math.random() * 2.6,
       size: 0.0029 + Math.random() * 0.0031,
-      delay: initial ? Math.random() * 6 : Math.random() * 2.5, life: initial ? 1 : 0,
+      delay: initial ? Math.random() * 6 : Math.random() * 2.5, life: initial ? 1 : 0, breeze: false,
     };
     if (initial) {   // pre-age some petals so the air isn't empty on load
       const age = Math.random() * 9;
-      p.x += p.vx * age * 1.6; p.y += p.vy * age;
+      p.x += p.vx * age; p.y += p.vy * age;
       p.delay = Math.random() < 0.55 ? 0 : p.delay;
     }
+    return p;
+  },
+  // petals carried in from the left by the breeze: they ride the current under the title, then settle
+  spawnBreeze(initial) {
+    const B = this.L.breeze;
+    const p = {
+      x: B.x0 - Math.random() * 0.05, y: B.y + (Math.random() - 0.5) * B.h,
+      vx: 0.08 + Math.random() * 0.04, vy: 0,
+      rot: Math.random() * 6.283, vr: (Math.random() - 0.5) * 4,
+      flip: Math.random() * 6.283, vf: 3 + Math.random() * 3,
+      size: 0.0025 + Math.random() * 0.0025,
+      delay: initial ? Math.random() * 8 : 0.6 + Math.random() * 4, life: 0, breeze: true,
+      bv: 0.08 + Math.random() * 0.05, ph: Math.random() * 6.283, lane: (Math.random() - 0.5) * B.h * 0.8,
+    };
+    if (initial && Math.random() < 0.5) { p.delay = 0; p.life = 1; p.x = B.x0 + Math.random() * (B.x1 - B.x0); p.y = B.y + p.lane; }
     return p;
   },
   spawnFly() {
@@ -2412,18 +2986,157 @@ const FX = {
     if (this.pp) { this.pv[0] = this.pv[0] * 0.6 + (x - this.pp[0]) * 0.4; this.pv[1] = this.pv[1] * 0.6 + (y - this.pp[1]) * 0.4; }
     this.pp = [x, y];
   },
+
+  /* One gust of air: 2–3 parallel ribbons on a shared path that draw themselves left → right under the
+     title and, about half the time, curl up at the end into a brushed swirl (concentric, so the lines
+     stay parallel through the turn). Each path is sampled once; every frame only the visible window
+     [tail, head] of it is turned into a tapered triangle strip. */
+  spawnGust() {
+    const B = this.L.breeze;
+    const n = 2 + (Math.random() < 0.4 ? 1 : 0);
+    const span = (B.x1 - B.x0) * (0.5 + Math.random() * 0.4);
+    const x0 = B.x0 + Math.random() * (B.x1 - B.x0 - span) * 0.7;
+    const y0 = B.y + (Math.random() - 0.5) * B.h * 0.7;
+    const amp = B.h * (0.2 + Math.random() * 0.3), cyc = 0.8 + Math.random() * 1.4, ph = Math.random() * 6.283;
+    const rise = (Math.random() - 0.35) * B.h * 0.5;
+    const curl = Math.random() < 0.55 ? B.h * (0.3 + Math.random() * 0.16) : 0;
+    const turn = Math.PI * (1.3 + Math.random() * 0.5);
+    const gap = B.h * (0.15 + Math.random() * 0.07);
+    const v = 0.13 + Math.random() * 0.06, len = 0.1 + Math.random() * 0.1;
+    const w = B.w * (0.8 + Math.random() * 0.4), a = 0.65 + Math.random() * 0.25;
+    for (let i = 0; i < n; i++) {
+      const dy = (i - (n - 1) / 2) * gap;
+      this.ribbons.push(this.makeRibbon(x0 + (Math.random() - 0.5) * 0.02, x0 + span, y0, dy, amp, cyc, ph, rise, curl, turn,
+        { v: v * (0.96 + Math.random() * 0.08), len: len * (0.85 + Math.random() * 0.3), w: w * (i === 1 ? 1 : 0.8), a, t: -(i * 0.07 + Math.random() * 0.08) }));
+    }
+  },
+  makeRibbon(xs, xe, y0, dy, amp, cyc, ph, rise, curl, turn, r) {
+    const pts = [];
+    const N1 = 40;
+    for (let j = 0; j <= N1; j++) {   // flat at both ends (sin² envelope), so the curl joins without a kink
+      const u = j / N1, e = Math.sin(Math.PI * u);
+      pts.push(xs + (xe - xs) * u, y0 + dy + rise * u * u * (3 - 2 * u) + amp * e * e * Math.sin(u * cyc * 6.283 + ph));
+    }
+    const R = curl - dy;            // shared centre: the lower line swings wider, the upper one tighter
+    if (curl && R > 0.004) {
+      const cx = xe, cy = y0 + rise + curl, N2 = 28;
+      for (let j = 1; j <= N2; j++) {
+        const u = j / N2, th = -Math.PI / 2 + turn * u, rr = R * (1 - 0.5 * u);
+        pts.push(cx + rr * Math.cos(th), cy + rr * Math.sin(th));
+      }
+    }
+    const n = pts.length / 2, cl = new Float32Array(n);
+    for (let j = 1; j < n; j++) cl[j] = cl[j - 1] + Math.hypot(pts[2 * j] - pts[2 * j - 2], pts[2 * j + 1] - pts[2 * j - 1]);
+    return Object.assign(r, { pts: new Float32Array(pts), cl, total: cl[n - 1] });
+  },
+  updateBreeze(dt, S, P) {
+    const B = this.L.breeze;
+    if (!B || REDUCED) { if (this.strips.length) { this.strips = []; P.setWind(this.bufW, 0, this.strips); } return; }
+    this.nextGust -= dt * (1 + S.gust * 0.9);              // gusts come quicker when the wind picks up
+    if (this.nextGust <= 0) {
+      if (this.ribbons.length < 15) this.spawnGust();
+      this.nextGust = 1.1 + Math.random() * 1.2;
+    }
+    const D = this.bufW, strips = this.strips, fg = S.fgOff, minW = 4 / P.pxPerUnit;
+    const night = 1 - S.night * 0.35;
+    strips.length = 0;
+    let nv = 0;
+    for (let i = 0; i < this.ribbons.length; i++) {
+      const r = this.ribbons[i];
+      r.t += dt;
+      if (r.t <= 0) continue;
+      const head = Math.min(r.total, r.v * r.t), tail = r.v * r.t - r.len;
+      if (tail >= r.total) { this.ribbons.splice(i--, 1); continue; }
+      const t0 = Math.max(0, tail), span = head - t0;
+      if (span < 1e-4) continue;
+      const M = Math.max(6, Math.min(36, Math.ceil(span / 0.005)));
+      if (nv + M * 2 > 2048) break;
+      const alpha = r.a * night * Math.min(1, r.t / 0.3) * Math.min(1, (r.total - tail) / (r.len * 0.7));
+      const first = nv, pts = r.pts, cl = r.cl;
+      let seg = 0;
+      for (let j = 0; j < M; j++) {
+        const u = j / (M - 1), s = t0 + span * u;
+        while (seg < cl.length - 2 && cl[seg + 1] < s) seg++;
+        const s0 = cl[seg], s1 = cl[seg + 1], f = s1 > s0 ? Math.min(1, (s - s0) / (s1 - s0)) : 0;
+        const ax = pts[seg * 2], ay = pts[seg * 2 + 1], bx = pts[seg * 2 + 2], by = pts[seg * 2 + 3];
+        let tx = bx - ax, ty = by - ay;
+        const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+        // a brush stroke: pointed at both ends, fullest a little behind the head
+        const prof = Math.pow(Math.sin(Math.PI * Math.pow(u, 0.75)), 0.7);
+        const hw = Math.max(minW, r.w * prof) * 0.5, nx = -ty * hw, ny = tx * hw;
+        const x = ax + (bx - ax) * f + fg[0], y = ay + (by - ay) * f + fg[1], al = alpha * Math.min(1, prof * 1.6);
+        const o = nv * 4;
+        D[o] = x + nx; D[o + 1] = y + ny; D[o + 2] = 1; D[o + 3] = al;
+        D[o + 4] = x - nx; D[o + 5] = y - ny; D[o + 6] = -1; D[o + 7] = al;
+        nv += 2;
+      }
+      strips.push([first, nv - first]);
+    }
+    P.setWind(D, nv, strips);
+  },
+
+  /* a small flock crosses the sky every half minute or so, by day: flapping, then gliding */
+  spawnFlock() {
+    const L = this.L, dir = Math.random() < 0.7 ? 1 : -1;
+    const n = 4 + ((Math.random() * 4) | 0);
+    const y0 = L.landscape ? 0.6 + Math.random() * 0.24 : 0.62 + Math.random() * 0.22, v = (0.05 + Math.random() * 0.025) * dir;
+    for (let i = 0; i < n; i++) {
+      const side = i % 2 ? 1 : -1, rank = Math.ceil(i / 2);      // a loose V behind the leader
+      this.birds.push({
+        x: (dir > 0 ? -0.05 : L.A + 0.05) - dir * (rank * 0.028 + Math.random() * 0.012),
+        y: y0 + side * rank * 0.011 + (Math.random() - 0.5) * 0.008,
+        vx: v * (0.95 + Math.random() * 0.1), t: -Math.random() * 0.3, seed: Math.random() * 6.283,
+        ph: Math.random() * 6.283, hz: 3 + Math.random() * 2, flapping: Math.random() < 0.75, left: Math.random() * 1.5,
+        size: 0.016 + Math.random() * 0.006, tilt: (Math.random() - 0.5) * 0.12,
+      });
+    }
+  },
+  updateBirds(dt, S, P) {
+    const L = this.L;
+    this.nextFlock -= dt;
+    if (this.nextFlock <= 0) {
+      this.nextFlock = 18 + Math.random() * 17;
+      if (S.night < 0.3 && !this.birds.length && !REDUCED) this.spawnFlock();
+    }
+    const Bf = this.bufB, fade = Math.max(0, 1 - S.night * 2.5), mg = S.mgOff;
+    let c = 0;
+    for (let i = 0; i < this.birds.length; i++) {
+      const b = this.birds[i];
+      b.t += dt;
+      if (b.t < 0) continue;
+      b.x += b.vx * dt;
+      if ((b.vx > 0 && b.x > L.A + 0.06) || (b.vx < 0 && b.x < -0.06) || fade <= 0) { this.birds.splice(i--, 1); continue; }
+      b.left -= dt;
+      if (b.left <= 0) { b.flapping = !b.flapping; b.left = b.flapping ? 1.2 + Math.random() * 1.6 : 0.8 + Math.random() * 1.4; }
+      if (b.flapping) b.ph += dt * b.hz * 6.283;
+      const o = c * 8;
+      Bf[o] = b.x + mg[0] * 0.5; Bf[o + 1] = b.y + Math.sin(b.t * 1.1 + b.seed) * 0.004 + mg[1] * 0.5;
+      Bf[o + 2] = b.size; Bf[o + 3] = b.tilt;
+      Bf[o + 4] = 0.85 * fade * Math.min(1, b.t / 0.5);
+      Bf[o + 5] = b.flapping && Math.sin(b.ph) > 0 ? 6 : 7; Bf[o + 6] = 1; Bf[o + 7] = 0;
+      if (++c >= 32) break;
+    }
+    P.setParticles('birds', Bf, c);
+  },
+
   update(dt, S, P) {
-    const L = this.L, n = S.night, fg = S.fgOff, mg = S.mgOff;
+    const L = this.L, n = S.night, fg = S.fgOff, mg = S.mgOff, Bz = L.breeze;
     // ---- petals
-    const wind = -0.02 - S.gust * 0.061;
+    const wind = 0.012 + S.gust * 0.055;
     const pv = this.pv, pp = this.pp, B = this.bufP;
     let c = 0;
     for (let i = 0; i < this.petals.length; i++) {
       const p = this.petals[i];
       if (p.delay > 0) { p.delay -= dt; continue; }
       p.life += dt;
-      p.vx += (wind + Math.sin(S.time * 0.6 + p.y * 10.8) * 0.011 - p.vx) * Math.min(1, dt * 0.7);
-      p.vy += (-0.018 - p.vy) * Math.min(1, dt * 0.4);
+      if (p.breeze && p.x < Bz.x1) {          // riding the current under the title
+        const yc = Bz.y + p.lane + Math.sin(p.x * 9 + p.ph + S.time * 0.8) * Bz.h * 0.3;
+        p.vx += (p.bv * (1 + S.gust * 0.5) - p.vx) * Math.min(1, dt * 2);
+        p.vy += ((yc - p.y) * 1.6 - p.vy) * Math.min(1, dt * 2.5);
+      } else {                                 // falling, drifting downwind
+        p.vx += (wind + Math.sin(S.time * 0.6 + p.y * 10.8) * 0.011 - p.vx) * Math.min(1, dt * 0.7);
+        p.vy += (-0.018 - p.vy) * Math.min(1, dt * 0.4);
+      }
       if (pp) {
         const dx = p.x - pp[0], dy = p.y - pp[1], d2 = dx * dx + dy * dy;
         if (d2 < 0.02) { const k = (1 - d2 / 0.02) * 2.2; p.vx += pv[0] * k; p.vy += pv[1] * k; }
@@ -2432,7 +3145,7 @@ const FX = {
       p.y += (p.vy + Math.cos(S.time * 1.4 + p.flip) * 0.0056) * dt;
       p.rot += p.vr * dt; p.flip += p.vf * dt;
       const gy = groundHeight(L.ground, p.x);
-      if (p.x < -0.04 || p.y < gy - 0.004 || p.y > 1.1) { this.petals[i] = this.spawn(false); continue; }
+      if (p.x > L.A + 0.04 || p.x < -0.2 || p.y < gy - 0.004 || p.y > 1.1) { this.petals[i] = p.breeze ? this.spawnBreeze(false) : this.spawn(false); continue; }
       const fade = Math.min(1, p.life * 2) * Math.min(1, (p.y - gy + 0.004) / 0.033);
       const fl = Math.cos(p.flip), o = c * 8;
       B[o] = p.x + fg[0]; B[o + 1] = p.y + fg[1]; B[o + 2] = p.size * 2.8; B[o + 3] = -p.rot;
@@ -2468,7 +3181,7 @@ const FX = {
           this.steam.push({
             x: T.chimney[0] + (Math.random() - 0.5) * H * 0.1, y: T.chimney[1], age: this.steamAcc,
             life: 2.8 + Math.random() * 0.9, s0: H * (0.45 + Math.random() * 0.15), s1: H * (2.0 + Math.random() * 0.9),
-            vx: -0.003 + (Math.random() - 0.5) * 0.004, vy: 0.012 + Math.random() * 0.006,
+            vx: 0.001 + (Math.random() - 0.5) * 0.004, vy: 0.012 + Math.random() * 0.006,
             rot: Math.random() * 6.283, vr: (Math.random() - 0.5) * 0.5, cell: 3 + (k % 3),
           });
         }
@@ -2489,7 +3202,485 @@ const FX = {
       if (++c >= 256) break;
     }
     P.setParticles('steam', SB, c);
+    this.updateBreeze(dt, S, P);
+    this.updateBirds(dt, S, P);
     this.pv[0] *= 0.9; this.pv[1] *= 0.9;
+  },
+};
+
+/* ---- life.js ---- */
+/* =====================================================================
+   life.js — the tree is lived in. Songbirds (robins and white-eyes) perch on its branches and on top of
+   the blossom: they look about, peck, hop and shake out their wings, chase each other round the crown,
+   fly off and come back, and sleep there at night. A trail of ants runs up and down the trunk (the
+   ones coming down carry bits of blossom home), and a ladybird and a beetle wander the bark.
+   Perches and paths come from the tree's own painted geometry, and perched birds ride the same wind
+   warp as the branch under them (Painter.swayAt mirrors the shader), so nothing slides.
+   Everything is drawn as instanced sprites from the atlas, in one batch straight after the tree.
+   ===================================================================== */
+const BIRD_CELL = { idle: 0, peck: 1, crouch: 2, up: 3, down: 4, spread: 5, sleep: 6 };   // + 8 robin, + 16 white-eye
+const FEET = 34 / 128;              // a bird's feet sit this far below the centre of its sprite
+const ANT = 24, LADY = 26, LADY_OPEN = 27, BEETLE = 28;
+const easeIO = (t) => t * t * (3 - 2 * t);
+const clampTilt = (vx, vy) => Math.max(-0.45, Math.min(0.45, Math.atan2(vy, Math.abs(vx) + 1e-6) * 0.5));
+const turnToward = (a, b, k) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * k;
+
+function quadAt(o, t) {             // point and unit tangent on a painted branch (a quadratic curve)
+  const u = 1 - t;
+  const dx = 2 * u * (o.cx - o.x0) + 2 * t * (o.x1 - o.cx), dy = 2 * u * (o.cy - o.y0) + 2 * t * (o.y1 - o.cy);
+  const dl = Math.hypot(dx, dy) || 1;
+  return [u * u * o.x0 + 2 * u * t * o.cx + t * t * o.x1, u * u * o.y0 + 2 * u * t * o.cy + t * t * o.y1, dx / dl, dy / dl];
+}
+
+/* Places a small bird can sit and be seen: the tops of branches where no blossom covers them, and the
+   tops of blossom masses that nothing painted later hides. Tree space in, scene space out. */
+function findPerches(geo, s, ox, oy, A) {
+  const F = geo.front;
+  const hidden = (x, y, from = 0, k = 1.12) => {
+    for (let i = from; i < F.length; i++) { const m = F[i]; if (((x - m.x) / (m.rx * k)) ** 2 + ((y - m.y) / (m.ry * k)) ** 2 < 1) return true; }
+    return false;
+  };
+  const cand = [];
+  for (const o of geo.branches) {
+    for (let t = 0.12; t <= 0.9; t += 0.04) {
+      const [x, y, tx, ty] = quadAt(o, t);
+      if (Math.abs(ty) > 0.5) continue;                          // steeper than 30°: nothing to stand on
+      const w = o.w0 + (o.w1 - o.w0) * t;
+      if (w < 0.0075 * s) continue;                               // too thin to hold a bird
+      let nx = -ty, ny = tx;
+      if (ny < 0) { nx = -nx; ny = -ny; }
+      const px = x + nx * w * 0.4, py = y + ny * w * 0.4;         // on top of the branch
+      if (hidden(px, py)) continue;
+      cand.push({ x: px, y: py, kind: 'branch', score: 1 + w / (0.02 * s) + (hidden(px, py + 0.016 * s) ? 0 : 0.5) });
+    }
+  }
+  F.forEach((m, i) => {
+    if (m.rx < 0.05 * s) return;
+    for (const f of [-0.35, 0, 0.35]) {
+      const x = m.x + f * m.rx, y = m.y + m.ry * Math.sqrt(1 - f * f) * 0.8;   // a little into the flowers, never floating
+      if (hidden(x, y, i + 1, 1.05) || hidden(x, y + 0.02 * s, i + 1, 1.05)) continue;
+      cand.push({ x, y, kind: 'bloom', score: 0.9 });
+    }
+  });
+  cand.sort((a, b) => b.score - a.score);
+  const out = [], gap = 0.045 * s;
+  for (const c of cand) {
+    const X = ox + c.x, Y = oy + c.y;
+    if (X < 0.03 || X > A - 0.03 || Y > 0.95) continue;
+    if (out.some(p => Math.hypot(p.x - X, p.y - Y) < gap)) continue;
+    out.push({ x: X, y: Y, kind: c.kind, bird: null });
+    if (out.length >= 18) break;
+  }
+  return out;
+}
+
+const Life = {
+  init() {
+    this.buf = new Float32Array(256 * 8);
+    this.birds = []; this.ants = []; this.crawlers = []; this.perches = [];
+  },
+  resize(L) {
+    this.L = L;
+    this.birds = []; this.ants = []; this.crawlers = []; this.perches = []; this.trunk = null;
+    const geo = L.tree && L.tree.geo;
+    if (!geo) return;
+    const [ox, oy] = L.treeBase, s = L.treeS, k = Math.max(s, 0.85);
+    this.perches = findPerches(geo, s, ox, oy, L.A);
+    const T = geo.trunk;
+    this.trunk = { x0: ox + T.x0, y0: oy + T.y0, cx: ox + T.cx, cy: oy + T.cy, x1: ox + T.x1, y1: oy + T.y1, w0: T.w0, w1: T.w1 };
+    this.trunkLen = Math.hypot(T.x1 - T.x0, T.y1 - T.y0);
+    this.birdSize = 0.058 * k; this.antSize = 0.012 * k; this.ladySize = 0.019 * k; this.beetleSize = 0.021 * k;
+    const n = Math.min(L.landscape ? 4 : 3, this.perches.length);
+    for (let i = 0; i < n; i++) {
+      const b = { sp: i % 2, face: Math.random() < 0.5 ? 1 : -1, x: 0, y: 0, st: 'away', wait: 2 + i * 2, perch: null, pose: 'idle', poseT: 0, then: null,
+        att: 0, tilt: 0, ph: Math.random() * 6.283, next: 1, stay: 4 + Math.random() * 9, hopT: 0, bob: 0 };
+      if (i < n - 1) { const p = this.freePerch(); if (p) this.sit(b, p); }   // most are home already when the page opens
+      this.birds.push(b);
+    }
+    for (let i = 0; i < 9; i++) {
+      const up = i % 3 !== 2;
+      this.ants.push({ dir: up ? 1 : -1, t: Math.random() * 0.9, ph: Math.random() * 6.283, sp: 0.85 + Math.random() * 0.35, pause: 0, wait: 0,
+        carry: !up && Math.random() < 0.65, cool: 0, crumb: Math.random() * 6.283 });
+    }
+    this.crawlers.push({ kind: 'lady', t: 0.55, v: 0.35, hd: 0.4, sp: 0.0032, pause: 0, flyIn: 18 + Math.random() * 20, fly: null });
+    this.crawlers.push({ kind: 'beetle', t: 0.24, v: 0.05, hd: -0.3, sp: 0.0022, pause: 1, flyIn: Infinity, fly: null });
+  },
+
+  /* ------------------------------ birds ------------------------------ */
+  freePerch(near) {
+    const free = this.perches.filter(p => !p.bird);
+    if (!free.length) return null;
+    if (near) {
+      const close = free.filter(p => { const d = Math.hypot(p.x - near[0], p.y - near[1]); return d > 0.04 && d < 0.35; });
+      if (close.length) return close[(Math.random() * close.length) | 0];
+    }
+    return free[(Math.random() * free.length) | 0];
+  },
+  sit(b, p) {
+    b.perch = p; p.bird = b; b.x = p.x; b.y = p.y; b.st = 'perch'; b.att = 1; b.tilt = 0;
+    b.pose = 'idle'; b.poseT = 0; b.then = null; b.next = 0.5 + Math.random() * 1.5; b.stay = 5 + Math.random() * 9;
+  },
+  // fly to (tx, ty) along an arc and settle on `land` (a perch), or vanish off-screen when there is none
+  flyTo(b, tx, ty, land, speed, mode, airborne) {
+    if (b.perch) { b.perch.bird = null; b.perch = null; }
+    if (land) land.bird = b;
+    const dx = tx - b.x, dy = ty - b.y, d = Math.hypot(dx, dy);
+    let cx, cy;
+    if (mode === 'return') { cx = tx + (b.x - tx) * 0.4; cy = ty + 0.1; }                       // swoop down onto the perch
+    else if (mode === 'leave') { cx = b.x + dx * 0.3; cy = Math.max(b.y, ty) + 0.04; }           // climb away
+    else { cx = b.x + dx * 0.5 + (Math.random() - 0.5) * d * 0.25; cy = Math.max(b.y, ty) + Math.min(0.12, 0.03 + d * 0.3); }
+    b.fl = { x0: b.x, y0: b.y, cx, cy, x1: tx, y1: ty, t: 0, dur: Math.max(0.45, d * 1.15 / speed), land, mode, fromPerch: !airborne && b.att > 0 };
+    b.face = dx >= 0 ? 1 : -1;
+    if (airborne) { b.st = 'fly'; b.pose = 'up'; }
+    else { b.st = 'takeoff'; b.pose = 'crouch'; b.poseT = 0.09; }
+  },
+  leave(b, speed) {
+    const A = this.L.A, r = Math.random();
+    const [tx, ty] = r < 0.45 ? [A * (0.2 + Math.random() * 0.5), 1.12] : r < 0.75 ? [-0.08, 0.62 + Math.random() * 0.3] : [A + 0.08, 0.6 + Math.random() * 0.35];
+    this.flyTo(b, tx, ty, null, speed, 'leave', b.st === 'fly' || b.st === 'play');
+  },
+  comeBack(b) {
+    const p = this.freePerch();
+    if (!p) { b.wait = 3; return; }
+    const A = this.L.A, r = Math.random();
+    const [sx, sy] = r < 0.4 ? [p.x + (Math.random() - 0.5) * 0.6, 1.1] : r < 0.7 ? [-0.08, 0.65 + Math.random() * 0.25] : [A + 0.08, 0.62 + Math.random() * 0.3];
+    b.x = sx; b.y = sy; b.att = 0;
+    this.flyTo(b, p.x, p.y, p, 0.36, 'return', true);
+  },
+  // two birds take off together and chase each other round a little loop above the crown, then settle again
+  play(a, c) {
+    const G = { cx: (a.x + c.x) / 2, cy: Math.max(a.y, c.y) + 0.07, dur: 2.4 + Math.random() * 1.4, R: 0.045 + Math.random() * 0.02,
+      w: (Math.random() < 0.5 ? 1 : -1) * 2 * Math.PI / (1.1 + Math.random() * 0.4) };
+    [a, c].forEach((b, i) => {
+      if (b.perch) { b.perch.bird = null; b.perch = null; }
+      Object.assign(b, { st: 'play', game: G, gph: i * Math.PI * 0.85, gx: b.x, gy: b.y, gt: -i * 0.25, pose: 'crouch', then: null, poseT: 0 });
+    });
+  },
+  decide(b) {
+    b.stay = 6 + Math.random() * 10;
+    const r = Math.random();
+    const mates = this.birds.filter(o => o !== b && o.st === 'perch' && Math.hypot(o.x - b.x, o.y - b.y) < 0.5);
+    if (r < 0.24 && mates.length) return this.play(b, mates[(Math.random() * mates.length) | 0]);
+    if (r < 0.5) return this.leave(b, 0.42);
+    const p = this.freePerch([b.x, b.y]);
+    if (p) this.flyTo(b, p.x, p.y, p, 0.3, 'flit');
+  },
+  // a click or tap near the tree: birds close by take fright, the ladybird takes off
+  poke(x, y) {
+    for (const b of this.birds) if (b.st === 'perch' && Math.hypot(b.x - x, b.y + 0.012 - y) < 0.1) this.leave(b, 0.5);
+    for (const c of this.crawlers) if (c.kind === 'lady' && !c.fly && this.trunk) {
+      const [cx, cy] = this.trunkAt(c.t, c.v);
+      if (Math.hypot(cx - x, cy - y) < 0.06) c.flyIn = 0;
+    }
+  },
+  updateBird(b, dt, S) {
+    const night = S.night > 0.6;
+    if (b.st === 'away') {
+      b.wait -= night ? dt * 4 : dt;                    // home to roost when it gets dark
+      if (b.wait <= 0) { if (REDUCED) b.wait = 5; else this.comeBack(b); }
+      return;
+    }
+    if (b.st === 'perch') {
+      if (b.bob > 0) b.bob = Math.max(0, b.bob - dt);
+      if (b.hopT > 0) b.hopT = Math.max(0, b.hopT - dt);
+      if (b.poseT > 0) {
+        b.poseT -= dt;
+        if (b.poseT <= 0) { b.pose = 'idle'; const f = b.then; b.then = null; if (f) f(); }
+      }
+      if (night) { if (b.poseT <= 0 && b.hopT <= 0) b.pose = 'sleep'; return; }
+      if (b.pose === 'sleep') { b.pose = 'idle'; b.next = 0.3; }
+      b.next -= dt; b.stay -= dt;
+      if (b.next <= 0 && b.poseT <= 0 && b.hopT <= 0) {
+        b.next = 0.6 + Math.random() * 2;
+        const r = Math.random();
+        if (r < 0.26) { b.face = -b.face; b.bob = 0.1; }                                       // look the other way
+        else if (r < 0.5) { b.pose = 'peck'; b.poseT = 0.2; if (Math.random() < 0.5) b.then = () => { b.pose = 'peck'; b.poseT = 0.18; }; }
+        else if (r < 0.68) { b.pose = 'crouch'; b.poseT = 0.1; b.then = () => { b.hopT = 0.28; if (Math.random() < 0.5) b.face = -b.face; }; }
+        else if (r < 0.78) { b.pose = 'spread'; b.poseT = 0.14; b.then = () => { b.pose = 'spread'; b.poseT = 0.12; }; }   // shake out the wings
+      }
+      if (b.stay <= 0 && b.poseT <= 0 && b.hopT <= 0 && !REDUCED) this.decide(b);
+      return;
+    }
+    if (b.st === 'takeoff') {
+      b.poseT -= dt;
+      if (b.poseT <= 0) { b.st = 'fly'; b.pose = 'up'; }
+      return;
+    }
+    if (b.st === 'play') {
+      const G = b.game;
+      b.gt += dt;
+      const t = b.gt;
+      if (t < 0) return;                                 // the second bird gives chase a moment later
+      const th = t * G.w + b.gph;
+      const cx = G.cx + Math.sin(t * 0.9) * 0.05, cy = G.cy + Math.sin(t * 1.7) * 0.02;
+      const k = easeIO(Math.min(1, t / 0.45));
+      const nx = b.gx + (cx + Math.cos(th) * G.R - b.gx) * k, ny = b.gy + (cy + Math.sin(th) * G.R * 0.55 - b.gy) * k;
+      const vx = nx - b.x, vy = ny - b.y;
+      b.x = nx; b.y = ny;
+      if (Math.abs(vx) > 1e-5) b.face = vx > 0 ? 1 : -1;
+      b.tilt = clampTilt(vx, vy);
+      b.ph += dt * 6.283 * 12; b.pose = Math.sin(b.ph) > 0 ? 'up' : 'down';
+      b.att = Math.max(0, 1 - t / 0.15);
+      if (t > G.dur) {
+        const p = Math.random() < 0.25 ? null : this.freePerch([b.x, b.y]);
+        if (p) this.flyTo(b, p.x, p.y, p, 0.3, 'flit', true); else this.leave(b, 0.4);
+      }
+      return;
+    }
+    // flying along an arc
+    const f = b.fl;
+    f.t += dt;
+    const u = Math.min(1, f.t / f.dur);
+    const e = f.mode === 'leave' ? u * u : f.mode === 'return' ? 1 - (1 - u) * (1 - u) : easeIO(u);
+    const w = 1 - e;
+    const x = w * w * f.x0 + 2 * w * e * f.cx + e * e * f.x1, y = w * w * f.y0 + 2 * w * e * f.cy + e * e * f.y1;
+    const vx = 2 * w * (f.cx - f.x0) + 2 * e * (f.x1 - f.cx), vy = 2 * w * (f.cy - f.y0) + 2 * e * (f.y1 - f.cy);
+    b.x = x; b.y = y;
+    if (Math.abs(vx) > 1e-4) b.face = vx > 0 ? 1 : -1;
+    b.tilt = clampTilt(vx, vy);
+    // still riding the branch for a moment after leaving it, and again just before touching down
+    b.att = Math.max(f.fromPerch ? 1 - f.t / 0.15 : 0, f.land ? 1 - (f.dur - f.t) / 0.15 : 0, 0);
+    const long = f.mode !== 'flit';
+    b.ph += dt * 6.283 * 11;
+    if (f.land && u > 0.82) b.pose = 'spread';                                         // braking to land
+    else if (long && f.t % 0.62 > 0.44) b.pose = 'down';                                // bounding flight: a beat of gliding
+    else b.pose = Math.sin(b.ph) > 0 ? 'up' : 'down';
+    if (u >= 1) {
+      if (f.land) { this.sit(b, f.land); b.bob = 0.14; }
+      else { b.st = 'away'; b.wait = 6 + Math.random() * 10; }
+    }
+  },
+  putBird(b, S, P, B, c) {
+    const fg = S.fgOff;
+    let fx = b.x + fg[0], fy = b.y + fg[1];
+    if (b.att > 0) { const d = P.swayAt('tree', fx, fy, S, fg); fx += d[0] * b.att; fy += d[1] * b.att; }
+    if (b.hopT > 0) { const u = 1 - b.hopT / 0.28; fy += 4 * u * (1 - u) * this.birdSize * 0.2; }
+    if (b.bob > 0) fy -= Math.sin(Math.PI * b.bob / 0.14) * this.birdSize * 0.04;
+    const sz = this.birdSize, th = b.tilt, right = b.face > 0, off = FEET * sz, o = c * 8;
+    B[o] = fx + (right ? -1 : 1) * Math.sin(th) * off; B[o + 1] = fy + Math.cos(th) * off;
+    B[o + 2] = sz; B[o + 3] = right ? th : Math.PI - th;
+    B[o + 4] = 1; B[o + 5] = 8 + b.sp * 8 + BIRD_CELL[b.pose]; B[o + 6] = right ? 1 : -1; B[o + 7] = 2;
+  },
+
+  /* ------------------------------ bugs on the trunk ------------------------------ */
+  // a point on the bark: t up the trunk (0 at the roots, 1 at the fork), v across it (-1 left edge … 1 right edge)
+  trunkAt(t, v) {
+    const o = this.trunk, [x, y, tx, ty] = quadAt(o, t), w = (o.w0 + (o.w1 - o.w0) * t) / 2;
+    return [x + ty * v * w, y - tx * v * w, tx, ty];
+  },
+  antLane(a, t) { return (a.dir > 0 ? -0.05 : 0.28) + 0.07 * Math.sin(t * 38 + a.ph); },
+  updateAnts(dt) {
+    const speed = 0.013 / this.trunkLen, A = this.ants;
+    for (const a of A) {
+      if (a.wait > 0) {                                  // in among the branches, or home under the grass
+        a.wait -= dt;
+        if (a.wait <= 0) { a.dir = -a.dir; a.carry = a.dir < 0 && Math.random() < 0.65; }
+        continue;
+      }
+      if (a.cool > 0) a.cool -= dt;
+      if (a.pause > 0) a.pause -= dt;
+      else {
+        a.t += a.dir * a.sp * speed * dt;
+        if (Math.random() < dt * 0.12) a.pause = 0.25 + Math.random() * 0.7;
+      }
+      if (a.t > 0.93) { a.t = 0.93; a.wait = 1.5 + Math.random() * 4; }
+      if (a.t < -0.05) { a.t = -0.05; a.wait = 1 + Math.random() * 3.5; }
+    }
+    for (let i = 0; i < A.length; i++) for (let j = i + 1; j < A.length; j++) {   // ants meeting on the trail stop to touch antennae
+      const a = A[i], b = A[j];
+      if (a.dir !== b.dir && a.wait <= 0 && b.wait <= 0 && a.cool <= 0 && b.cool <= 0 && Math.abs(a.t - b.t) < 0.012) { a.pause = b.pause = 0.55; a.cool = b.cool = 4; }
+    }
+  },
+  updateCrawler(c, dt, S) {
+    const halfW = (t) => (this.trunk.w0 + (this.trunk.w1 - this.trunk.w0) * t) / 2;
+    if (c.fly) {
+      c.fly.t += dt;
+      if (c.fly.t >= c.fly.dur) { c.t = c.fly.to[0]; c.v = c.fly.to[1]; c.fly = null; c.pause = 1 + Math.random(); }
+      return;
+    }
+    if (c.kind === 'lady' && S.night > 0.6) return;       // the ladybird sleeps; the beetle is out at night
+    c.flyIn -= dt;
+    if (c.flyIn <= 0 && !REDUCED) {                       // open the wing cases and hop to another spot on the bark
+      c.fly = { t: 0, dur: 1.1, from: [c.t, c.v], to: [0.15 + Math.random() * 0.6, -0.3 + Math.random() * 0.9] };
+      c.flyIn = 22 + Math.random() * 26;
+      return;
+    }
+    if (c.pause > 0) { c.pause -= dt; return; }
+    if (Math.random() < dt * 0.22) { c.pause = 0.8 + Math.random() * 2.5; return; }
+    c.hd += (Math.random() - 0.5) * 3 * dt;
+    // stay on the open bark: above the grass, below the fork, clear of the boy's shoulder
+    if (c.t < 0.18) c.hd = turnToward(c.hd, 0, dt * 2.5);
+    else if (c.t > 0.78) c.hd = turnToward(c.hd, Math.PI, dt * 2.5);
+    if (c.v < -0.35) c.hd = turnToward(c.hd, Math.PI / 2, dt * 2.5);
+    else if (c.v > 0.7) c.hd = turnToward(c.hd, -Math.PI / 2, dt * 2.5);
+    c.t += Math.cos(c.hd) * c.sp * dt / this.trunkLen;
+    c.v += Math.sin(c.hd) * c.sp * dt / halfW(c.t);
+  },
+
+  update(dt, S, P) {
+    if (!this.trunk) { P.setParticles('life', this.buf, 0); return; }
+    const pp = FX.pp, pv = FX.pv;
+    if (pp && Math.hypot(pv[0], pv[1]) > 0.005) {         // a quick pointer sweep near a bird startles it
+      for (const b of this.birds) if (b.st === 'perch' && Math.hypot(b.x - pp[0], b.y + 0.012 - pp[1]) < 0.05) this.leave(b, 0.5);
+    }
+    for (const b of this.birds) this.updateBird(b, dt, S);
+    this.updateAnts(dt);
+    for (const c of this.crawlers) this.updateCrawler(c, dt, S);
+
+    const B = this.buf, fg = S.fgOff;
+    let n = 0;
+    const put = (x, y, size, rot, alpha, cell, flip) => {
+      const o = n * 8;
+      B[o] = x + fg[0]; B[o + 1] = y + fg[1]; B[o + 2] = size; B[o + 3] = rot; B[o + 4] = alpha; B[o + 5] = cell; B[o + 6] = flip; B[o + 7] = 2;
+      n++;
+    };
+    for (const a of this.ants) {
+      if (a.wait > 0) continue;
+      const alpha = smoothstep(-0.05, 0, a.t) * (1 - smoothstep(0.86, 0.93, a.t));
+      if (alpha <= 0.01) continue;
+      const [x, y] = this.trunkAt(a.t, this.antLane(a, a.t)), t2 = a.t + 0.004 * a.dir;
+      const [x2, y2] = this.trunkAt(t2, this.antLane(a, t2));
+      const hd = Math.atan2(y2 - y, x2 - x), walking = a.pause <= 0;
+      put(x, y, this.antSize, hd - Math.PI / 2, alpha, ANT + (walking ? (Math.floor(S.time * 10 + a.ph) & 1) : 0), 1);
+      if (a.carry) put(x + Math.cos(hd) * this.antSize * 0.42, y + Math.sin(hd) * this.antSize * 0.42, this.antSize * 0.75, a.crumb, alpha, 0, 0.7);
+    }
+    for (const c of this.crawlers) {
+      const big = c.kind === 'lady' ? this.ladySize : this.beetleSize;
+      if (c.fly) {
+        const u = c.fly.t / c.fly.dur, e = easeIO(u);
+        const [x0, y0] = this.trunkAt(c.fly.from[0], c.fly.from[1]), [x1, y1, tx, ty] = this.trunkAt(c.fly.to[0], c.fly.to[1]);
+        const lift = Math.sin(Math.PI * u);
+        const x = x0 + (x1 - x0) * e + ty * lift * 0.03, y = y0 + (y1 - y0) * e - tx * lift * 0.03 + lift * 0.01;
+        put(x, y, big * (1 + 0.5 * lift), Math.atan2(y1 - y0, x1 - x0) - Math.PI / 2 + Math.sin(S.time * 30) * 0.08, 1, LADY_OPEN, 1);
+        continue;
+      }
+      const [x, y, tx, ty] = this.trunkAt(c.t, c.v);
+      const dx = Math.cos(c.hd) * tx + Math.sin(c.hd) * ty, dy = Math.cos(c.hd) * ty - Math.sin(c.hd) * tx;
+      const moving = c.pause <= 0 && !(c.kind === 'lady' && S.night > 0.6);
+      put(x, y, big, Math.atan2(dy, dx) - Math.PI / 2 + (moving ? Math.sin(S.time * 14 + c.t * 40) * 0.07 : 0), 1, c.kind === 'lady' ? LADY : BEETLE, 1);
+    }
+    for (const b of this.birds) if (b.st !== 'away') { this.putBird(b, S, P, B, n); n++; }
+    P.setParticles('life', B, n);
+  },
+};
+
+/* ---- sound.js ---- */
+/* =====================================================================
+   sound.js — the forest ambience. Nothing is downloaded until sound starts.
+   Browsers forbid audio before the visitor interacts, so it begins softly on
+   their first tap / click / key (unless they muted it before), and the sound
+   button turns it on and off. The loop is decoded with Web Audio and played
+   gaplessly; at night it is muffled and quieter.
+   ===================================================================== */
+const Sound = {
+  KEY: 'sneakyram-sound',
+  init(btn) {
+    this.btn = btn;
+    this.src = btn.getAttribute('data-src');
+    this.on = false;
+    this.night = 0;
+    let pref = null;
+    try { pref = localStorage.getItem(this.KEY); } catch (e) { /* storage can be unavailable */ }
+    this.wanted = pref !== 'off';
+    this.sync();
+    btn.addEventListener('click', () => (this.on ? this.stop() : this.start()));
+    // the first real gesture anywhere else starts it (unless this visitor muted it last time)
+    const first = (e) => {
+      if (e.target && e.target.closest && e.target.closest('.sound')) return;   // the button handles itself
+      for (const t of ['pointerup', 'touchend', 'keydown']) window.removeEventListener(t, first, true);
+      if (this.wanted && !this.on) this.start();
+    };
+    for (const t of ['pointerup', 'touchend', 'keydown']) window.addEventListener(t, first, true);
+    document.addEventListener('visibilitychange', () => {
+      if (!this.ctx) return;
+      if (document.hidden) this.ctx.suspend();
+      else if (this.on) this.ctx.resume();
+    });
+  },
+  save(v) { try { localStorage.setItem(this.KEY, v); } catch (e) { /* ignore */ } },
+  sync() {
+    this.btn.setAttribute('aria-pressed', this.on ? 'true' : 'false');
+    this.btn.setAttribute('aria-label', this.on ? 'Turn sound off' : 'Turn sound on');
+  },
+  level() { return 0.42 * (1 - 0.4 * this.night); },
+  start() {
+    this.on = true; this.wanted = true;
+    this.save('on'); this.sync();
+    try {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) throw new Error('no Web Audio');
+        this.ctx = new AC();
+        this.gain = this.ctx.createGain();
+        this.gain.gain.value = 0;
+        this.filter = this.ctx.createBiquadFilter();
+        this.filter.type = 'lowpass';
+        this.filter.Q.value = 0.5;
+        this.filter.frequency.value = this.cutoff();
+        this.filter.connect(this.gain);
+        this.gain.connect(this.ctx.destination);
+      }
+      this.ctx.resume();                         // called inside the gesture, as browsers require
+    } catch (e) { return this.fail(e); }
+    this.load().then(() => {
+      if (!this.on) return;
+      if (!this.source) {
+        const s = this.ctx.createBufferSource();
+        s.buffer = this.buffer;
+        s.loop = true;
+        s.loopStart = this.loopStart;
+        s.loopEnd = this.loopEnd;
+        s.connect(this.filter);
+        s.start(0, this.loopStart);
+        this.source = s;
+      }
+      this.ramp(this.level(), 2.5);
+    }).catch((e) => this.fail(e));
+  },
+  stop() {
+    this.on = false; this.wanted = false;
+    this.save('off'); this.sync();
+    if (!this.ctx) return;
+    this.ramp(0, 0.6);
+    clearTimeout(this.sleep);
+    this.sleep = setTimeout(() => { if (!this.on) this.ctx.suspend(); }, 700);
+  },
+  fail(e) {
+    console.warn('[hero] sound unavailable', e);
+    this.on = false; this.sync();
+  },
+  load() {
+    if (!this.loading) {
+      this.loading = fetch(this.src)
+        .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
+        .then((data) => new Promise((ok, no) => this.ctx.decodeAudioData(data, ok, no)))
+        .then((buf) => {
+          this.buffer = buf;
+          // trim any encoder padding (true silence never occurs in a forest), so the loop is seamless
+          const d = buf.getChannelData(0), sr = buf.sampleRate, lim = Math.min(d.length, sr * 0.25);
+          let a = 0, b = d.length - 1;
+          while (a < lim && Math.abs(d[a]) < 1e-4) a++;
+          while (b > d.length - lim && Math.abs(d[b]) < 1e-4) b--;
+          this.loopStart = a / sr;
+          this.loopEnd = (b + 1) / sr;
+        });
+    }
+    return this.loading;
+  },
+  ramp(to, secs) {
+    const t = this.ctx.currentTime, g = this.gain.gain;
+    g.cancelScheduledValues(t);
+    g.setValueAtTime(g.value, t);
+    g.linearRampToValueAtTime(to, t + secs);
+  },
+  cutoff() { return 18000 * Math.pow(1500 / 18000, this.night); },   // night muffles the treble
+  setNight(n) {
+    if (Math.abs(n - this.night) < 0.01 && n !== 0 && n !== 1) return;
+    this.night = n;
+    if (!this.ctx || !this.on) return;
+    const t = this.ctx.currentTime;
+    this.filter.frequency.setTargetAtTime(this.cutoff(), t, 0.3);
+    this.gain.gain.setTargetAtTime(this.level(), t, 0.5);
   },
 };
 
@@ -2525,17 +3716,17 @@ function computeLayout(W, H) {
     L.trunkX = A - lerp(0.09, 0.115, wide);
     L.treeS = lerp(0.74, 1.0, wide);
     L.boyH = lerp(0.17, 0.2, wide);
-    const bw = 0.86 * Math.min(1.1, Math.max(0.74, A / 1.78));
+    const bw = 0.74 * Math.min(1.1, Math.max(0.74, A / 1.78));
     L.groundLo = 0.062; L.groundHi = 0.112;
     L.clouds = [
       { seed: 37, x: A * 0.72, y: 0.82, w: 0.27, par: 0.008, amp: 0.02, per: 80, hatch: 0.6,
         spec: { n0: 6, rmax: 0.1, tilt: 0, profile: [[0, 0.03], [0.25, 0.15], [0.5, 0.2], [0.75, 0.12], [1, 0.02]] } },
       { seed: 23, x: A * 0.335, y: 0.43, w: 0.34, par: 0.011, amp: 0.025, per: 70, hatch: 0.8,
         spec: { n0: 9, rmax: 0.1, tilt: 0.02, profile: [[0, 0.04], [0.16, 0.14], [0.4, 0.22], [0.62, 0.18], [0.82, 0.11], [1, 0.03]] } },
-      { seed: 11, x: -0.09, y: 0.505, w: bw, par: 0.016, amp: 0.014, per: 110, hatch: 1,
+      { seed: 11, x: -0.09, y: 0.53, w: bw, par: 0.016, amp: 0.014, per: 110, hatch: 1,
         spec: { n0: 10, rmax: 0.14, tilt: 0.06, profile: [[0, 0.22], [0.06, 0.34], [0.18, 0.40], [0.3, 0.37], [0.44, 0.29], [0.58, 0.21], [0.72, 0.13], [0.86, 0.07], [1, 0.02]] } },
     ];
-    L.title = { size: Math.min(H * 0.2, W * 0.125), x: W * 0.075 };
+    L.title = { size: Math.min(H * 0.16, W * 0.1), x: W * 0.075 };
   } else {
     L.moon = { x: A * 0.68, y: 0.80, r: lerp(0.058, 0.075, t) };
     L.trunkX = A - 0.05;
@@ -2545,10 +3736,10 @@ function computeLayout(W, H) {
     L.clouds = [
       { seed: 23, x: A * 0.64, y: 0.6, w: 0.15, par: 0.01, amp: 0.008, per: 70, hatch: 0.5,
         spec: { n0: 6, rmax: 0.1, tilt: 0, profile: [[0, 0.03], [0.2, 0.12], [0.42, 0.17], [0.66, 0.13], [0.85, 0.08], [1, 0.02]] } },
-      { seed: 11, x: -0.08, y: 0.73, w: A * 0.78, par: 0.014, amp: 0.01, per: 110, hatch: 1,
+      { seed: 11, x: -0.08, y: 0.74, w: A * 0.68, par: 0.014, amp: 0.01, per: 110, hatch: 1,
         spec: { n0: 13, rmax: 0.11, tilt: 0.05, profile: [[0, 0.24], [0.08, 0.36], [0.2, 0.4], [0.36, 0.34], [0.52, 0.26], [0.7, 0.15], [0.86, 0.07], [1, 0.02]] } },
     ];
-    L.title = { size: Math.min(W * 0.22, H * 0.11), x: W * 0.08, bottom: H * 0.5 };
+    L.title = { size: Math.min(W * 0.18, H * 0.09), x: W * 0.08, bottom: H * 0.52 };
   }
   // the boy sits just left of the trunk, hands planted near its roots
   const cu = L.boyH / BOY_SIT_CU;                 // scene units per char unit
@@ -2558,16 +3749,21 @@ function computeLayout(W, H) {
   const rampEnd = feetX - 0.03;
   L.ground = [L.groundLo, L.groundHi, rampEnd - (L.landscape ? 0.45 : 0.3), rampEnd];
   L.shade = [L.trunkX - 0.17 * L.treeS, 0.36 * L.treeS];
-  if (L.landscape) L.title.bottom = (groundHeight(L.ground, (W * 0.1) / H) + 0.06) * H;
+  if (L.landscape) L.title.bottom = (groundHeight(L.ground, (W * 0.1) / H) + 0.085) * H;   // room for the breeze below
   // the viaduct: between the title and the boy in landscape; behind the tree, under the title, in portrait
   if (L.landscape) {
     const titleRight = (L.title.x + L.title.size * 2.12) / H;
     const x0 = Math.max(A * 0.355, titleRight + 0.09), x1 = Math.min(A * 0.70, feetX - 0.02);   // clear the title by an end-tree crown
     const trainH = lerp(0.034, 0.04, smoothstep(1.2, 1.75, A));
     L.via = { x0, x1, rail: 0.31, base: 0.07, n: Math.max(3, Math.round((x1 - x0) / 0.095)), trainH, speed: 0.048, ends: true };
+    // the breeze: a current of air just over the grass, flowing left → right beneath the lettering
+    const gy = groundHeight(L.ground, L.title.x / H + 0.12) + 0.015, base = (L.title.bottom + L.title.size * 0.08) / H;   // grass tips, letters' feet
+    L.breeze = { x0: -0.1, x1: titleRight + 0.2, y: lerp(gy, base, 0.5), h: (base - gy) * 0.6, w: 0.012 };
   } else {
     const x0 = -0.2, x1 = A + 0.2;
     L.via = { x0, x1, rail: 0.455, base: 0.07, n: Math.max(3, Math.round((x1 - x0) / 0.125)), trainH: 0.032, speed: 0.042, ends: false };
+    const base = (L.title.bottom + L.title.size * 0.08) / H, roof = L.via.rail + L.via.trainH * 1.3;
+    L.breeze = { x0: -0.1, x1: A * 0.9, y: lerp(roof, base, 0.5), h: Math.max(0.012, (base - roof) * 0.6), w: 0.0095 };
   }
   return L;
 }
@@ -2601,6 +3797,7 @@ const App = {
     if (params.has('night')) this.S.night = parseFloat(params.get('night'));   // preview a mid-transition frame
     this.applyNightToDom(this.S.night);
     FX.init();
+    Life.init();
     this.ft = [];
     if (typeof this.afterInit === 'function') this.afterInit();
     this.build(true);
@@ -2618,7 +3815,7 @@ const App = {
     this.frames = 0;
     this._frame = (t) => this.frame(t);
     requestAnimationFrame(this._frame);
-    if (params.has('bench')) window.__bench = { App: this, FX, buildTree, buildBackdropBack, buildBackdropFront, buildMeadow, paintClumpMass, makeView, PAL, mulberry32 };   // test hook, only with ?bench
+    if (params.has('bench')) window.__bench = { App: this, FX, Life, buildTree, buildBackdropBack, buildBackdropFront, buildMeadow, buildSkyDetail, paintClumpMass, makeView, PAL, mulberry32 };   // test hook, only with ?bench
   },
   makePainter() {
     try {
@@ -2664,7 +3861,13 @@ const App = {
       const boyJob = Promise.all([Boy.raster({}, cuPx), Boy.raster({ blink: true }, cuPx), Boy.raster({ rimOnly: true }, cuPx)])
         .catch((e) => { console.warn('[hero] could not paint the boy', e); return null; });
       await slice(); if (!alive()) return;
-      const tree = buildTree({ seed: 7, s: L.treeS, pxPerUnit: k });
+      const sky = buildSkyDetail(L, k);
+      P.setLayer('skyDetail', sky.day, sky.night, sky.rect, { mode: 1, tiles: [sky.day, sky.night], tileCols: 8 }); lap('sky');
+      await slice(); if (!alive()) return;
+      const steps = buildTreeSteps({ seed: 7, s: L.treeS, pxPerUnit: k });
+      let st;
+      while (!(st = steps.next()).done) { await slice(); if (!alive()) return; }
+      const tree = st.value;
       const baseY = groundHeight(L.ground, L.trunkX) - 0.012;
       L.tree = tree; L.treeBase = [L.trunkX, baseY];
       P.setLayer('tree', tree.canvas, null, [L.trunkX + tree.rect[0], baseY + tree.rect[1], tree.rect[2], tree.rect[3]],
@@ -2681,7 +3884,7 @@ const App = {
       P.setLayer('meadow', md.canvas, null, md.rect, { sway: [0.0026, 2, 0, 0] }); lap('meadow');
       const tr = L.train = buildTrain(k, L.via.trainH);
       P.setLayer('train', tr.canvas, tr.glow, tr.rect, { mode: 2, emit: [0.03, 1.0], clip: L.via.ends ? [L.via.x0 + 0.004, L.via.x1 - 0.004] : null });
-      if (!P.atlas) P.setAtlas(buildAtlas(), 4, 2);
+      if (!P.atlas) P.setAtlas(buildAtlas(), ATLAS_COLS, ATLAS_ROWS);
       lap('train+atlas');
       const boy = await boyJob;
       if (!alive()) return;
@@ -2706,6 +3909,7 @@ const App = {
     S.ground = L.ground;
     S.moon.r = L.moon.r;
     FX.resize(L);
+    Life.resize(L);
     this.boyReady = true;
     this.nextBlink = S.time + 2.5;
     this.ft.length = 0; this.sinceCommit = 0;
@@ -2725,6 +3929,7 @@ const App = {
   },
   applyNightToDom(n) {
     document.documentElement.style.setProperty('--night', n.toFixed(4));
+    if (typeof Sound !== 'undefined' && Sound.btn) Sound.setNight(n);
   },
   /* Drop resolution (not frames) when the device can't keep up; decide within about a second.
      If it later runs calmly at the display's rate, step back up once; if that can't hold, stay put. */
@@ -2819,6 +4024,7 @@ const App = {
         }
       }
       FX.update(dt, S, P);
+      Life.update(dt, S, P);
       if (typeof this.afterFrame === 'function') this.afterFrame(dt);
       P.render(S);
     }
@@ -2843,6 +4049,8 @@ App.afterInit = function () {
   syncBtn(S.nightTo > 0.5);
   this.onToggle = syncBtn;
   this.btn.addEventListener('click', () => this.toggleNight());
+  const sb = document.querySelector('.sound');
+  if (sb) { Sound.night = S.nightTo; Sound.init(sb); }
   // the moon is a switch too; petals dodge the pointer
   const toScene = (e) => {
     const r = this.hero.getBoundingClientRect();
@@ -2854,7 +4062,10 @@ App.afterInit = function () {
     if (over !== this.moonOver) { this.hero.style.cursor = over ? 'pointer' : ''; this.moonOver = over; }
     FX.pointer(x, y);
   }, { passive: true });
-  this.hero.addEventListener('click', (e) => { const [x, y] = toScene(e); if (this.overMoon(x, y)) this.toggleNight(); });
+  this.hero.addEventListener('click', (e) => {
+    const [x, y] = toScene(e);
+    if (this.overMoon(x, y)) this.toggleNight(); else Life.poke(x, y);   // a tap near the tree startles the birds
+  });
 };
 
 // one orchestrated entrance, once the whole painting is ready: it fades up, then the title is brushed in
