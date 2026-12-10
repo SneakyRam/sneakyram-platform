@@ -130,6 +130,31 @@ body {
   padding: 0;
   transition: transform .5s var(--ease-out), background-color .3s;
 }
+/* the ambience switch shares the toggle's look, one step to its left */
+.sound {
+  position: absolute;
+  z-index: 6;
+  top: clamp(16px, 3.2vh, 34px);
+  right: calc(clamp(16px, 2.6vw, 40px) + 56px);
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in oklab, rgba(255,255,255,.65), rgba(190,205,255,.35) calc(var(--night) * 100%));
+  background: color-mix(in oklab, rgba(255,255,255,.16), rgba(12,20,48,.35) calc(var(--night) * 100%));
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  color: color-mix(in oklab, #fff, #dfe7ff calc(var(--night) * 100%));
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+  transition: transform .5s var(--ease-out);
+}
+.sound:hover { transform: scale(1.05); }
+.sound:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+.sound svg { width: 22px; height: 22px; overflow: visible; }
+.sound__waves, .sound__off { transition: opacity .3s; }
+.sound[aria-pressed="true"] .sound__off, .sound[aria-pressed="false"] .sound__waves { opacity: 0; }
 .toggle:hover { transform: rotate(-14deg) scale(1.05); }
 .toggle:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
 .toggle svg { width: 22px; height: 22px; overflow: visible; }
@@ -142,4 +167,19 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .toggle, .toggle__moon, .toggle__sun, .title__line, .hero::after { transition: none !important; }
+}
+
+/* Phones and tablets: reveal the title with a compositor-only fade (a moving mask can make some
+   mobile browsers re-run the paint filters every frame), and skip the live blur behind the toggle. */
+@media (hover: none) {
+  .title__line {
+    -webkit-mask-image: none;
+            mask-image: none;
+    opacity: 0;
+    transform: translateY(0.06em);
+    transition: opacity 1.2s var(--ease-out), transform 1.4s var(--ease-out);
+  }
+  .is-in .title__line { opacity: 1; transform: none; transition-delay: .5s; }
+  .is-in .title__line + .title__line { transition-delay: .85s; }
+  .toggle, .sound { -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
