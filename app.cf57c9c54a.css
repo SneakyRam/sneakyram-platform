@@ -43,15 +43,14 @@ body {
   overflow: hidden;
   isolation: isolate;
 }
-.scene, .fx {
+.scene {
   position: absolute;
   inset: 0;
+  z-index: 0;
   width: 100%;
   height: 100%;
   display: block;
 }
-.fx { pointer-events: none; z-index: 3; }
-.scene { z-index: 0; }
 
 /* CSS fallback when WebGL2 isn't there */
 .no-webgl .hero {
@@ -60,20 +59,10 @@ body {
     linear-gradient(to top, #bfe0f6, #4a86d8 45%, #1a3a94);
 }
 
-/* paper / canvas tooth over everything — makes WebGL + SVG read as one painting */
-.grain {
-  position: absolute;
-  inset: 0;
-  z-index: 4;
-  pointer-events: none;
-  background-size: 256px 256px;
-  mix-blend-mode: soft-light;
-  opacity: 0.32;
-}
-
 /* ===================== title ===================== */
 /* Hand-painted lettering: one copy in a watercolor wash (day), one in moonlit gouache (night),
-   cross-faded with --night so the paint itself changes with the light. */
+   cross-faded with --night so the paint itself changes with the light. Each paint is its own
+   composited layer, so fading and the brush-in mask never re-run the SVG filters per frame. */
 .title {
   position: absolute;
   z-index: 5;
@@ -87,7 +76,8 @@ body {
   letter-spacing: 0.01em;
   user-select: none;
 }
-.title__paint { display: block; }
+.title { --py: 0.26em; --px: 0.32em; }
+.title__paint { display: block; padding: var(--py) var(--px); will-change: opacity; }
 .title__paint--day { color: #18318a; filter: url(#wash); opacity: calc(1 - var(--night)); }
 .title__paint--night {
   position: absolute;
@@ -97,7 +87,9 @@ body {
   opacity: var(--night);
 }
 .title__line {
+  position: relative;
   display: block;
+  margin: calc(-1 * var(--py)) calc(-1 * var(--px));
   -webkit-mask-image: linear-gradient(100deg, #000 40%, rgba(0,0,0,.6) 47%, transparent 56%);
           mask-image: linear-gradient(100deg, #000 40%, rgba(0,0,0,.6) 47%, transparent 56%);
   -webkit-mask-size: 260% 100%;
@@ -110,41 +102,13 @@ body {
 }
 .is-in .title__line { -webkit-mask-position: 0 0; mask-position: 0 0; transition-delay: .55s; }
 .is-in .title__line + .title__line { transition-delay: 1.05s; }
-.title__line + .title__line { margin-left: 0.02em; }
+/* sibling margins collapse to the most negative one, so the second line takes both paddings back */
+.title__line + .title__line { margin-left: calc(0.02em - var(--px)); margin-top: calc(-2 * var(--py)); }
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
 .defs { position: absolute; width: 0; height: 0; overflow: hidden; }
-
-/* ===================== the boy ===================== */
-.boy {
-  /* palette — tweak freely */
-  --b-ink: #1a1c2e;
-  --b-skin: #eab894;
-  --b-skin-s: #c98a68;
-  --b-blush: #ec8a80;
-  --b-hair: #16171f;
-  --b-hair-hi: #4d62ad;
-  --b-shirt: #f6f8fd;
-  --b-shirt-s: #b4c3ec;
-  --b-shirt-d: #8c9ed6;
-  --b-pants: #2c3a6c;
-  --b-pants-s: #1b2548;
-  --b-pants-hi: #4a5d9a;
-  --b-shoe: #f5f6f9;
-  --b-shoe-s: #c5cde2;
-  --b-sole: #e2e4eb;
-  --b-accent: #3e5bd6;
-  position: absolute;
-  z-index: 2;
-  left: 0;
-  top: 0;
-  pointer-events: none;
-  will-change: transform;
-}
-.boy__svg { display: block; width: 100%; height: 100%; overflow: visible; }
-.boy__rim { opacity: var(--night); }
 
 /* ===================== toggle ===================== */
 .toggle {
@@ -178,4 +142,19 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .toggle, .toggle__moon, .toggle__sun, .title__line, .hero::after { transition: none !important; }
+}
+
+/* Phones and tablets: reveal the title with a compositor-only fade (a moving mask can make some
+   mobile browsers re-run the paint filters every frame), and skip the live blur behind the toggle. */
+@media (hover: none) {
+  .title__line {
+    -webkit-mask-image: none;
+            mask-image: none;
+    opacity: 0;
+    transform: translateY(0.06em);
+    transition: opacity 1.2s var(--ease-out), transform 1.4s var(--ease-out);
+  }
+  .is-in .title__line { opacity: 1; transform: none; transition-delay: .5s; }
+  .is-in .title__line + .title__line { transition-delay: .85s; }
+  .toggle { -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
