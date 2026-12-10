@@ -233,7 +233,9 @@ uniform sampler2D uAtlas; uniform float uNight;
 out vec4 o;
 void main(){
   vec4 c = texture(uAtlas, vUv);
-  if (vB.w < 0.5 && c.a > 0.002) { vec3 rgb = c.rgb / c.a; c.rgb = mix(rgb, nightGrade(rgb) * 1.5, nightAt(uNight, vP.y)) * c.a; }
+  if ((vB.w < 0.5 || vB.w > 1.5) && c.a > 0.002) {   // 0: petals, lifted by moonlight · 2: birds and bugs, graded like the tree
+    vec3 rgb = c.rgb / c.a; c.rgb = mix(rgb, nightGrade(rgb) * (vB.w > 1.5 ? 1. : 1.5), nightAt(uNight, vP.y)) * c.a;
+  }
   o = c * vB.x;
 }`;
 
@@ -520,7 +522,7 @@ function tileNoise(n, cells, rng) {
   }
   return out;
 }
-function makeNoiseTexture(gl) {
+function noiseBytes() {
   const n = 256, rng = mulberry32(17);
   const c4 = tileNoise(n, 4, rng), c6 = tileNoise(n, 6, rng), c16 = tileNoise(n, 16, rng), c32 = tileNoise(n, 32, rng);
   const c9 = tileNoise(n, 9, rng), c12 = tileNoise(n, 12, rng);
@@ -531,7 +533,7 @@ function makeNoiseTexture(gl) {
     data[i * 4 + 2] = Math.round(c16[i] * 255);
     data[i * 4 + 3] = Math.round(c32[i] * 255);
   }
-  return glTexture(gl, n, n, { data, repeat: true });
+  return data;
 }
 function makePaperTexture(gl) {
   const n = 256, rng = mulberry32(99);
@@ -636,7 +638,7 @@ function trimTiles(canvases, cols, margin) {
 }
 
 /* ============================ Painter ============================ */
-const NO_SWAY = [0, 0, 0, 0], NO_CLIP = [1, 0], NO_EMIT = [0, 0];
+const NO_SWAY = [0, 0, 0, 0], NO_CLIP = [1, 0], NO_EMIT = [0, 0], NO_SHIFT = [0, 0];
 
 class Painter {
   constructor(canvas) {
@@ -658,7 +660,7 @@ class Painter {
       this.sphBuf = buf(new Float32Array(4)); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0); gl.vertexAttribDivisor(1, 1);
     });
     this.partGroups = {};
-    for (const name of ['steam', 'petals', 'flies', 'birds']) {
+    for (const name of ['steam', 'petals', 'flies', 'birds', 'life']) {
       const g = { count: 0 };
       g.vao = vao(() => {
         buf(new Float32Array([-0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, 0.5])); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
@@ -673,7 +675,8 @@ class Painter {
       gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
     });
     this.windStrips = [];
-    this.noiseTex = makeNoiseTexture(gl);
+    this.noise = noiseBytes();               // kept on the CPU too, so swayAt() can follow the wind exactly
+    this.noiseTex = glTexture(gl, 256, 256, { data: this.noise, repeat: true });
     this.paperTex = makePaperTexture(gl);
     this.layers = {};
     this.clouds = [];
@@ -852,6 +855,28 @@ class Painter {
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, g.count * 8);
   }
 
+  /* CPU twin of the wind warp in FS_LAYER (keep the two in step): how far the painting of layer `name`,
+     drawn at offset `off`, appears shifted at scene point (x, y). Things sitting on the tree add this so
+     they ride the very branch under them instead of sliding over it. */
+  swayAt(name, x, y, S, off) {
+    const L = this.layers[name], sw = L && L.sway;
+    if (!sw || sw[1] > 1.5) return NO_SHIFT;
+    const r = L.rect, px = r[0] + off[0] + sw[2] * r[2], py = r[1] + off[1] + sw[3] * r[3];
+    let w = smoothstep(0.06, 0.75, Math.hypot(x - px, y - py)); w *= w;
+    if (w <= 0) return NO_SHIFT;
+    const t = S.time, g = S.gust;
+    const a = this.noiseAt(x * 0.3 - t * 0.045, y * 0.3, 0), b = this.noiseAt(x * 2.7 - t * 0.35, y * 2.7 - t * 0.2, 1);
+    const wave = Math.sin(t * 0.62 - x * 2.2) * 0.55 + Math.sin(t * 1.07 - x * 3.7 + 1.3) * 0.25 + (a - 0.5) * 1.4;
+    const k = sw[0] * w, bn = (b - 0.5) * 0.45, wg = wave * (1 + g);
+    return [(wg + g * 0.9 + 0.6 * bn) * k, (0.28 * wg - 0.18 * g + bn) * k];
+  }
+  noiseAt(u, v, ch) {                   // bilinear, repeating: what texture() returns for the 256² noise
+    const n = 256, d = this.noise, x = u * n - 0.5, y = v * n - 0.5, i = Math.floor(x), j = Math.floor(y), fx = x - i, fy = y - j;
+    const i0 = ((i % n) + n) % n, i1 = (i0 + 1) % n, j0 = ((j % n) + n) % n, j1 = (j0 + 1) % n;
+    const a = d[(j0 * n + i0) * 4 + ch], b = d[(j0 * n + i1) * 4 + ch], c = d[(j1 * n + i0) * 4 + ch], e = d[(j1 * n + i1) * 4 + ch];
+    return ((a + (b - a) * fx) * (1 - fy) + (c + (e - c) * fx) * fy) / 255;
+  }
+
   drawLayer(L, x, y, extra) {
     const gl = this.gl, P = this.P.layer, r = L.rect;
     gl.uniform2f(P.u.uSpan, r[2], r[3]);
@@ -1002,6 +1027,7 @@ class Painter {
     if (this.partGroups.steam.count) { this.drawParticles('steam', S); this.useLayerProgram(S); }
     if (Ls.backdropFront) this.drawLayer(Ls.backdropFront, mg[0], mg[1]);
     if (Ls.tree) this.drawLayer(Ls.tree, fg[0], fg[1]);
+    if (this.partGroups.life.count) { this.drawParticles('life', S); this.useLayerProgram(S); }   // birds and bugs on the tree
     if (Ls.meadow) this.drawLayer(Ls.meadow, fg[0], fg[1]);
     if (this.windStrips.length) { this.drawWind(S); this.useLayerProgram(S); }
     if (Ls.boy) this.drawLayer(Ls.boy, fg[0], fg[1]);
@@ -2025,14 +2051,207 @@ function buildSkyDetail(L, k) {
 }
 
 /* ------------------------------ particle atlas ------------------------------ */
-// 4 × 2 cells of 128 px: 0 petal front · 1 petal back · 2 firefly glow · 3–5 steam puffs · 6–7 bird (wings up, down)
+// 8 × 4 cells of 128 px.
+//  row 0:  0 petal front · 1 petal back · 2 firefly glow · 3–5 steam puffs · 6–7 far bird (wings up, down)
+//  row 1:  8–14  robin:      idle · peck · crouch · wings up · wings down · wings spread · asleep
+//  row 2: 16–22  white-eye:  the same seven poses
+//  row 3: 24–25 ant (two strides) · 26 ladybird · 27 ladybird, wings open · 28 beetle
+const ATLAS_COLS = 8, ATLAS_ROWS = 4;
+const BIRD_POSES = ['idle', 'peck', 'crouch', 'up', 'down', 'spread', 'sleep'];
+const BIRD_PALS = [
+  { back: '#87603f', breast: '#ee7b37', belly: '#f6e9d2', wing: '#6f4f30', far: '#4f3720', edge: '#c49466', beak: '#3a2a22', leg: '#4e352a', ring: null },   // robin
+  { back: '#97b13a', breast: '#f3d53c', belly: '#f2f2de', wing: '#79932f', far: '#58701f', edge: '#d3e384', beak: '#3a3330', leg: '#5c5248', ring: '#ffffff' }, // white-eye
+];
+
+/* A small songbird, side on and facing right, in a 128 px cell centred on (0, 0) with its feet at y = +34.
+   Ink silhouette first (a thick stroke the fills then cover), so only the outer contour stays inked. */
+function paintSongbird(g, pose, Pl) {
+  const INK = '#2a2030';
+  const fly = pose === 'up' || pose === 'down', sleep = pose === 'sleep', peck = pose === 'peck', crouch = pose === 'crouch', spread = pose === 'spread';
+  const tilt = fly ? -0.06 : sleep ? -0.14 : peck ? -0.12 : spread ? -0.6 : crouch ? -0.28 : -0.42;
+  const bx = fly ? -2 : -4, by = fly ? 2 : crouch ? 14 : sleep ? 13 : spread ? 8 : 10;
+  const rx = sleep ? 25 : fly ? 27 : 26, ry = sleep ? 20 : fly ? 14 : 17;
+  const ct = Math.cos(tilt), st = Math.sin(tilt);
+  const at = (d, q = 0) => [bx + ct * d - st * q, by + st * d + ct * q];          // d along the body, q below its axis
+  const head = fly ? [24, -4, 11.5] : peck ? [25, 7, 12] : crouch ? [16, -3, 12.5] : spread ? [10, -17, 12.5] : sleep ? [11, -4, 12] : [15, -12, 12.5];
+  const body = () => { g.beginPath(); g.ellipse(bx, by, rx, ry, tilt, 0, 6.283); };
+  const headP = () => { g.beginPath(); g.arc(head[0], head[1], head[2], 0, 6.283); };
+  g.lineJoin = 'round'; g.lineCap = 'round';
+  const wing = (pts, fill, feathers) => {             // pts: root, leading control, tip, trailing control, back
+    g.beginPath(); g.moveTo(pts[0][0], pts[0][1]);
+    g.quadraticCurveTo(pts[1][0], pts[1][1], pts[2][0], pts[2][1]);
+    g.quadraticCurveTo(pts[3][0], pts[3][1], pts[4][0], pts[4][1]);
+    g.closePath();
+    g.fillStyle = fill; g.fill(); g.lineWidth = 2.6; g.strokeStyle = INK; g.stroke();
+    if (feathers) {
+      g.beginPath();
+      for (let i = 1; i <= 3; i++) {
+        const t = i / 4, u = 1 - t;
+        const x = u * u * pts[2][0] + 2 * u * t * pts[3][0] + t * t * pts[4][0], y = u * u * pts[2][1] + 2 * u * t * pts[3][1] + t * t * pts[4][1];
+        g.moveTo(x, y); g.lineTo(x + (pts[0][0] - x) * 0.35, y + (pts[0][1] - y) * 0.35);
+      }
+      g.lineWidth = 1.6; g.strokeStyle = 'rgba(42,32,48,0.7)'; g.stroke();
+      g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); g.quadraticCurveTo(pts[1][0], pts[1][1], pts[2][0], pts[2][1]);
+      g.lineWidth = 2; g.strokeStyle = Pl.edge; g.stroke();
+    }
+  };
+  // the far wing, behind the body
+  if (pose === 'up') wing([at(rx * 0.25, -ry * 0.4), [14, -36], [0, -48], [-26, -30], at(-rx * 0.55, -ry * 0.45)], Pl.far, false);
+  if (spread) wing([at(rx * 0.25, -ry * 0.5), [30, -36], [26, -52], [2, -40], at(-rx * 0.25, -ry * 0.6)], Pl.far, false);
+  // tail
+  {
+    const base = fly ? at(-rx * 0.9, -1) : at(-rx * 0.82, 1);
+    const dir = fly ? [-1, 0.06] : sleep ? [-0.75, 0.66] : [-ct * 0.97 - 0.2, -st + 0.25];
+    const dl = Math.hypot(dir[0], dir[1]), dx = dir[0] / dl, dy = dir[1] / dl, nx = -dy, ny = dx, L = sleep ? 18 : 23;
+    g.beginPath();
+    g.moveTo(base[0] + nx * 5, base[1] + ny * 5);
+    g.lineTo(base[0] + dx * L + nx * 7, base[1] + dy * L + ny * 7);
+    g.lineTo(base[0] + dx * (L - 3), base[1] + dy * (L - 3));
+    g.lineTo(base[0] + dx * L - nx * 7, base[1] + dy * L - ny * 7);
+    g.lineTo(base[0] - nx * 5, base[1] - ny * 5);
+    g.closePath();
+    g.fillStyle = Pl.wing; g.fill(); g.lineWidth = 2.6; g.strokeStyle = INK; g.stroke();
+  }
+  // legs
+  g.strokeStyle = Pl.leg; g.lineWidth = 2.4;
+  if (fly) { g.beginPath(); const a = at(-rx * 0.15, ry * 0.85), b = at(-rx * 0.55, ry * 0.95); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); }
+  else {
+    const hipA = at(-2, ry * 0.8), hipB = at(5, ry * 0.8);
+    g.beginPath();
+    if (crouch) { g.moveTo(hipA[0], hipA[1]); g.lineTo(-7, 30); g.lineTo(-3, 34); g.moveTo(hipB[0], hipB[1]); g.lineTo(1, 30); g.lineTo(5, 34); }
+    else { g.moveTo(hipA[0], hipA[1]); g.lineTo(-3, 34); g.moveTo(hipB[0], hipB[1]); g.lineTo(5, 34); }
+    g.moveTo(-9, 34); g.lineTo(2, 34); g.moveTo(-1, 34); g.lineTo(11, 33.5); g.moveTo(-3, 34); g.lineTo(-8, 36);
+    g.stroke();
+  }
+  // ink silhouette, then the fills over it
+  g.lineWidth = 5.2; g.strokeStyle = INK;
+  body(); g.stroke(); headP(); g.stroke();
+  g.fillStyle = Pl.back; body(); g.fill(); headP(); g.fill();
+  g.save(); body(); g.clip();
+  g.fillStyle = Pl.breast; g.beginPath(); { const c = at(rx * 0.5, ry * 0.3); g.ellipse(c[0], c[1], 16, 17, tilt, 0, 6.283); } g.fill();
+  g.fillStyle = Pl.belly; g.beginPath(); { const c = at(-rx * 0.05, ry * 0.85); g.ellipse(c[0], c[1], 18, 9, tilt, 0, 6.283); } g.fill();
+  const sh = g.createLinearGradient(0, by - ry, 0, by + ry);
+  sh.addColorStop(0, 'rgba(255,255,255,0.18)'); sh.addColorStop(0.45, 'rgba(255,255,255,0)'); sh.addColorStop(1, 'rgba(40,24,48,0.28)');
+  g.fillStyle = sh; g.fillRect(bx - 40, by - 40, 80, 80);
+  g.restore();
+  g.save(); headP(); g.clip();
+  g.fillStyle = Pl.breast; g.beginPath(); g.ellipse(head[0] + 5, head[1] + 8, 11, 9, 0, 0, 6.283); g.fill();
+  const hs = g.createLinearGradient(0, head[1] - head[2], 0, head[1] + head[2]);
+  hs.addColorStop(0, 'rgba(255,255,255,0.22)'); hs.addColorStop(0.5, 'rgba(255,255,255,0)'); hs.addColorStop(1, 'rgba(40,24,48,0.18)');
+  g.fillStyle = hs; g.fillRect(head[0] - 20, head[1] - 20, 40, 40);
+  g.restore();
+  // the near wing
+  if (pose === 'up') wing([at(rx * 0.3, -ry * 0.45), [4, -42], [-14, -52], [-36, -30], at(-rx * 0.65, -ry * 0.5)], Pl.wing, true);
+  else if (pose === 'down') wing([at(rx * 0.3, -ry * 0.2), [12, 26], [-4, 42], [-28, 22], at(-rx * 0.6, -ry * 0.05)], Pl.wing, true);
+  else if (spread) wing([at(rx * 0.32, -ry * 0.42), [20, -44], [8, -54], [-20, -36], at(-rx * 0.45, -ry * 0.5)], Pl.wing, true);
+  else wing([at(rx * 0.32, -ry * 0.3), at(-rx * 0.2, -ry * (sleep ? 1.2 : 1.05)), at(-rx * 1.22, -ry * 0.05), at(-rx * 0.45, ry * 0.42), at(rx * 0.32, -ry * 0.3)], Pl.wing, true);
+  // face: eye (or a sleeping lid), the white-eye's ring, the beak
+  const ex = head[0] + (peck ? 5 : 4), ey = head[1] - (peck ? 1 : 3);
+  if (sleep) {
+    g.beginPath(); g.arc(ex, ey + 1, 3.2, 0.2, Math.PI - 0.2); g.lineWidth = 2; g.strokeStyle = INK; g.stroke();
+  } else {
+    if (Pl.ring) { g.beginPath(); g.arc(ex, ey, 5, 0, 6.283); g.fillStyle = Pl.ring; g.fill(); }
+    g.beginPath(); g.arc(ex, ey, 3, 0, 6.283); g.fillStyle = '#16101a'; g.fill();
+    g.beginPath(); g.arc(ex + 1, ey - 1.1, 1.1, 0, 6.283); g.fillStyle = '#ffffff'; g.fill();
+  }
+  {
+    const r = head[2], a = peck ? 0.75 : sleep ? 0.55 : 0.05, len = sleep ? 7 : 10;
+    const ca = Math.cos(a), sa = Math.sin(a), ox = head[0] + ca * r * 0.82, oy = head[1] + sa * r * 0.82 + 1;
+    g.beginPath();                                  // base across the beak's direction, then the tip
+    g.moveTo(ox + sa * 3.8, oy - ca * 3.8);
+    g.lineTo(ox + ca * len, oy + sa * len);
+    g.lineTo(ox - sa * 3.8, oy + ca * 3.8);
+    g.closePath();
+    g.fillStyle = Pl.beak; g.fill(); g.lineWidth = 1.4; g.strokeStyle = INK; g.stroke();
+  }
+}
+
+/* bugs seen from above, heading up the cell (scene +y once uploaded), centred on (0, 0) */
+function paintAnt(g, stride) {
+  const INK = '#120c0a', RIM = 'rgba(255,228,196,0.6)';
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  const legs = new Path2D();
+  for (const sd of [1, -1]) {
+    const f = (sd > 0) === (stride === 0);          // tripod gait: the two sides alternate
+    const legsXY = f
+      ? [[5, -8, 16, -16, 21, -30], [5, -2, 18, -3, 28, 5], [5, 4, 15, 12, 22, 28]]
+      : [[5, -8, 17, -11, 25, -19], [5, -2, 18, -5, 28, -9], [5, 4, 16, 9, 26, 19]];
+    for (const [ax, ay, kx, ky, fx, fy] of legsXY) { legs.moveTo(ax * sd, ay); legs.lineTo(kx * sd, ky); legs.lineTo(fx * sd, fy); }
+    legs.moveTo(3 * sd, -27); legs.quadraticCurveTo(5 * sd, -37, 8 * sd, -39); legs.lineTo(14 * sd, -46);
+  }
+  const body = new Path2D();
+  for (const [x, y, rx, ry] of [[0, 26, 11, 15], [0, 10, 3.5, 3.5], [0, -2, 6, 10], [0, -20, 8, 8.5]]) { body.moveTo(x + rx, y); body.ellipse(x, y, rx, ry, 0, 0, 6.283); }
+  g.strokeStyle = RIM; g.lineWidth = 6.5; g.stroke(legs); g.lineWidth = 7; g.stroke(body);   // the pale rim first
+  g.strokeStyle = INK; g.lineWidth = 3.2; g.stroke(legs);
+  g.fillStyle = '#1d1411'; g.fill(body); g.lineWidth = 2; g.stroke(body);
+  g.fillStyle = 'rgba(170,120,90,0.6)';
+  for (const [x, y, rx, ry] of [[-3.5, 20, 3.5, 6], [-2, -5, 2, 4], [-3, -23, 2.6, 2.8]]) { g.beginPath(); g.ellipse(x, y, rx, ry, -0.3, 0, 6.283); g.fill(); }
+}
+function paintLadybird(g, open) {
+  const INK = '#140c0c';
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.strokeStyle = INK; g.lineWidth = 3;
+  g.beginPath();
+  for (const sd of [1, -1]) for (const [a, b, c, d] of [[24, -10, 33, -17], [28, 4, 38, 4], [24, 18, 32, 27]]) { g.moveTo(a * sd, b); g.lineTo(c * sd, d); }
+  g.stroke();
+  if (open) {                                       // the gauzy flight wings unfold from under the shell
+    for (const sd of [1, -1]) {
+      g.beginPath(); g.ellipse(sd * 22, 22, 14, 30, sd * -0.5, 0, 6.283);
+      g.fillStyle = 'rgba(232,238,244,0.78)'; g.fill(); g.lineWidth = 1.5; g.strokeStyle = 'rgba(90,100,120,0.7)'; g.stroke();
+    }
+    g.beginPath(); g.ellipse(0, 12, 13, 22, 0, 0, 6.283); g.fillStyle = '#1a1010'; g.fill();
+  }
+  const shell = (sd) => {                           // one wing case, a half disc; open, it swings out from the front
+    g.save();
+    if (open) { g.translate(sd * 3, -12); g.rotate(-sd * 0.6); g.translate(-sd * 3, 12); }
+    g.beginPath(); g.moveTo(0, -24); g.arc(0, 6, 30, -Math.PI / 2, Math.PI / 2, sd < 0); g.closePath();
+    const gr = g.createRadialGradient(-10, -6, 2, 0, 6, 34);
+    gr.addColorStop(0, '#f2654c'); gr.addColorStop(0.55, '#d8352a'); gr.addColorStop(1, '#9c2119');
+    g.fillStyle = gr; g.fill(); g.lineWidth = 2.4; g.strokeStyle = INK; g.stroke();
+    g.fillStyle = INK;
+    for (const [x, y, r] of [[14, -2, 5.5], [18, 14, 6], [9, 26, 5]]) { g.beginPath(); g.arc(x * sd, y, r, 0, 6.283); g.fill(); }
+    g.restore();
+  };
+  if (!open) { g.beginPath(); g.arc(0, 6, 31, 0, 6.283); g.lineWidth = 6; g.strokeStyle = 'rgba(255,236,214,0.55)'; g.stroke(); }
+  shell(1); shell(-1);
+  if (!open) { g.beginPath(); g.arc(0, -10, 5.5, 0, 6.283); g.fillStyle = INK; g.fill(); }
+  g.beginPath(); g.ellipse(0, -22, 19, 11, 0, Math.PI, 0); g.closePath(); g.fillStyle = '#18100f'; g.fill();
+  g.fillStyle = '#f4efe6';
+  for (const sd of [1, -1]) { g.beginPath(); g.ellipse(sd * 10, -25, 5, 3.6, 0, 0, 6.283); g.fill(); }
+  g.beginPath(); g.ellipse(0, -33, 8, 5.5, 0, 0, 6.283); g.fillStyle = '#18100f'; g.fill();
+  if (!open) { g.beginPath(); g.arc(-12, -4, 7, Math.PI * 1.05, Math.PI * 1.6); g.lineWidth = 3; g.strokeStyle = 'rgba(255,255,255,0.55)'; g.stroke(); }
+}
+function paintBeetle(g) {
+  const INK = '#0c1414';
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.strokeStyle = INK; g.lineWidth = 3;
+  g.beginPath();
+  for (const sd of [1, -1]) {
+    for (const [a, b, c, d, e, f] of [[12, -22, 24, -30, 28, -42], [16, -4, 30, -2, 36, 8], [14, 14, 26, 26, 30, 40]]) { g.moveTo(a * sd, b); g.lineTo(c * sd, d); g.lineTo(e * sd, f); }
+    g.moveTo(4 * sd, -40); g.quadraticCurveTo(10 * sd, -52, 18 * sd, -56);
+  }
+  g.stroke();
+  const shell = (x, y, rx, ry) => {
+    g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, 6.283);
+    const gr = g.createLinearGradient(-rx, y - ry, rx, y + ry);
+    gr.addColorStop(0, '#5cc28a'); gr.addColorStop(0.45, '#23885e'); gr.addColorStop(1, '#0f3d36');
+    g.fillStyle = gr; g.fill(); g.lineWidth = 2.4; g.strokeStyle = INK; g.stroke();
+  };
+  g.beginPath(); g.ellipse(0, 10, 23, 32, 0, 0, 6.283); g.moveTo(17, -24); g.ellipse(0, -24, 17, 11, 0, 0, 6.283);
+  g.lineWidth = 6; g.strokeStyle = 'rgba(255,240,200,0.5)'; g.stroke();
+  shell(0, 10, 21, 30); shell(0, -24, 16, 10);
+  g.beginPath(); g.ellipse(0, -37, 9, 7, 0, 0, 6.283); g.fillStyle = '#10201f'; g.fill(); g.lineWidth = 2; g.stroke();
+  g.beginPath(); g.moveTo(0, -18); g.lineTo(0, 39); g.lineWidth = 2; g.strokeStyle = INK; g.stroke();
+  g.beginPath(); g.moveTo(-12, -8); g.quadraticCurveTo(-15, 10, -9, 30); g.lineWidth = 3.5; g.strokeStyle = 'rgba(230,255,190,0.6)'; g.stroke();
+  g.beginPath(); g.moveTo(-9, -27); g.lineTo(-3, -30); g.lineWidth = 2.5; g.stroke();
+}
+
 function buildAtlas() {
   const C = 128, c = document.createElement('canvas');
-  c.width = C * 4; c.height = C * 2;
+  c.width = C * ATLAS_COLS; c.height = C * ATLAS_ROWS;
   const g = c.getContext('2d');
-  const petal = (ox, fill0, fill1, edge) => {
-    g.save();
-    g.translate(ox + C / 2, C / 2);
+  const cell = (i, fn) => { g.save(); g.translate((i % ATLAS_COLS) * C + C / 2, Math.floor(i / ATLAS_COLS) * C + C / 2); fn(); g.restore(); };
+  const petal = (i, fill0, fill1, edge) => cell(i, () => {
     const s = C * 0.36;
     g.beginPath();
     g.moveTo(-s, 0);
@@ -2045,16 +2264,15 @@ function buildAtlas() {
     g.fillStyle = gr; g.fill();
     g.lineWidth = 3; g.strokeStyle = edge; g.stroke();
     g.beginPath(); g.moveTo(-s * 0.85, 0); g.quadraticCurveTo(0, -s * 0.05, s * 0.6, 0); g.lineWidth = 2.2; g.strokeStyle = 'rgba(160,140,200,0.35)'; g.stroke();
-    g.restore();
-  };
+  });
   petal(0, '#ece6f6', '#fffefa', 'rgba(120,98,150,0.55)');
-  petal(C, '#cbc3e6', '#dcd7f0', 'rgba(100,84,140,0.6)');
-  const fg = g.createRadialGradient(C * 2.5, C / 2, 0, C * 2.5, C / 2, C / 2);
-  fg.addColorStop(0, 'rgba(240,255,180,1)'); fg.addColorStop(0.16, 'rgba(214,246,130,0.7)'); fg.addColorStop(0.45, 'rgba(170,226,96,0.16)'); fg.addColorStop(1, 'rgba(160,220,90,0)');
-  g.fillStyle = fg; g.fillRect(C * 2, 0, C, C);
-  const bird = (cell, up) => {
-    g.save();
-    g.translate((cell % 4) * C + C / 2, (cell >> 2) * C + C / 2);
+  petal(1, '#cbc3e6', '#dcd7f0', 'rgba(100,84,140,0.6)');
+  cell(2, () => {
+    const fg = g.createRadialGradient(0, 0, 0, 0, 0, C / 2);
+    fg.addColorStop(0, 'rgba(240,255,180,1)'); fg.addColorStop(0.16, 'rgba(214,246,130,0.7)'); fg.addColorStop(0.45, 'rgba(170,226,96,0.16)'); fg.addColorStop(1, 'rgba(160,220,90,0)');
+    g.fillStyle = fg; g.fillRect(-C / 2, -C / 2, C, C);
+  });
+  const farBird = (i, up) => cell(i, () => {
     const s = C * 0.4, tip = up ? -0.46 : 0.34, mid = up ? -0.22 : 0.4;
     g.fillStyle = '#2a2937';
     g.beginPath();
@@ -2067,15 +2285,18 @@ function buildAtlas() {
     g.quadraticCurveTo(-s * 0.44, mid * s + s * 0.06, -s, tip * s);
     g.fill();
     g.beginPath(); g.ellipse(0, s * 0.07, s * 0.11, s * 0.065, 0, 0, 6.283); g.fill();
-    g.restore();
-  };
-  bird(6, true); bird(7, false);
+  });
+  farBird(6, true); farBird(7, false);
   const rng = mulberry32(808);
   for (let i = 0; i < 3; i++) {
-    const cx = ((3 + i) % 4) * C, cy = ((3 + i) >> 2) * C;
+    const n = 3 + i, cx = (n % ATLAS_COLS) * C, cy = Math.floor(n / ATLAS_COLS) * C;
     const V = { g, k: C, X: (x) => cx + x * C, Y: (y) => cy + (1 - y) * C };
     paintMass(V, rng, { x: 0.5, y: 0.48, rx: 0.34 - i * 0.02, ry: 0.29 + i * 0.015 }, PAL.puff, { flat: 0.25, hatch: 0.6, ink: 2.2, bumps: 7 + i });
   }
+  BIRD_PALS.forEach((pl, k) => BIRD_POSES.forEach((pose, j) => cell(8 + k * 8 + j, () => paintSongbird(g, pose, pl))));
+  cell(24, () => paintAnt(g, 0)); cell(25, () => paintAnt(g, 1));
+  cell(26, () => paintLadybird(g, false)); cell(27, () => paintLadybird(g, true));
+  cell(28, () => paintBeetle(g));
   return c;
 }
 
@@ -2337,12 +2558,16 @@ function* buildTreeSteps(opt) {
   for (let i = 0; i < front.length; i++) { paintBlossom(front[i], false); if (i === half) yield; }
   grainOver(V, 0.5);
 
+  const curve = (o) => ({ x0: o.x0, y0: o.y0, cx: o.cx, cy: o.cy, x1: o.x1, y1: o.y1, w0: o.w0, w1: o.w1, depth: o.depth });
   return {
     canvas: V.c,
     rect: V.rect,                                    // tree units (relative to the base)
     pivotUv: [(0 - V.rect[0]) / V.rect[2], (0 - V.rect[1]) / V.rect[3]],
     clusters: front.map(m => [m.x, m.y, m.rx]),
     env,
+    // the painted geometry, for whatever lives on the tree: branches (quadratic curves with their widths,
+    // the trunk first) and the front blossom masses in the order they were painted (later ones cover earlier)
+    geo: { trunk: curve(trunk), branches: segs.filter(o => o !== trunk && o.w0 > 0.006 * s).map(curve), front: front.map(m => ({ x: m.x, y: m.y, rx: m.rx, ry: m.ry })) },
   };
 }
 
@@ -2983,6 +3208,1102 @@ const FX = {
   },
 };
 
+/* ---- life.js ---- */
+/* =====================================================================
+   life.js — the tree is lived in. Songbirds (robins and white-eyes) perch on its branches and on top of
+   the blossom: they look about, peck, hop and shake out their wings, chase each other round the crown,
+   fly off and come back, and sleep there at night. A trail of ants runs up and down the trunk (the
+   ones coming down carry bits of blossom home), and a ladybird and a beetle wander the bark.
+   Perches and paths come from the tree's own painted geometry, and perched birds ride the same wind
+   warp as the branch under them (Painter.swayAt mirrors the shader), so nothing slides.
+   Everything is drawn as instanced sprites from the atlas, in one batch straight after the tree.
+   ===================================================================== */
+const BIRD_CELL = { idle: 0, peck: 1, crouch: 2, up: 3, down: 4, spread: 5, sleep: 6 };   // + 8 robin, + 16 white-eye
+const FEET = 34 / 128;              // a bird's feet sit this far below the centre of its sprite
+const ANT = 24, LADY = 26, LADY_OPEN = 27, BEETLE = 28;
+const easeIO = (t) => t * t * (3 - 2 * t);
+const clampTilt = (vx, vy) => Math.max(-0.45, Math.min(0.45, Math.atan2(vy, Math.abs(vx) + 1e-6) * 0.5));
+const turnToward = (a, b, k) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * k;
+
+function quadAt(o, t) {             // point and unit tangent on a painted branch (a quadratic curve)
+  const u = 1 - t;
+  const dx = 2 * u * (o.cx - o.x0) + 2 * t * (o.x1 - o.cx), dy = 2 * u * (o.cy - o.y0) + 2 * t * (o.y1 - o.cy);
+  const dl = Math.hypot(dx, dy) || 1;
+  return [u * u * o.x0 + 2 * u * t * o.cx + t * t * o.x1, u * u * o.y0 + 2 * u * t * o.cy + t * t * o.y1, dx / dl, dy / dl];
+}
+
+/* Places a small bird can sit and be seen: the tops of branches where no blossom covers them, and the
+   tops of blossom masses that nothing painted later hides. Tree space in, scene space out. */
+function findPerches(geo, s, ox, oy, A) {
+  const F = geo.front;
+  const hidden = (x, y, from = 0, k = 1.12) => {
+    for (let i = from; i < F.length; i++) { const m = F[i]; if (((x - m.x) / (m.rx * k)) ** 2 + ((y - m.y) / (m.ry * k)) ** 2 < 1) return true; }
+    return false;
+  };
+  const cand = [];
+  for (const o of geo.branches) {
+    for (let t = 0.12; t <= 0.9; t += 0.04) {
+      const [x, y, tx, ty] = quadAt(o, t);
+      if (Math.abs(ty) > 0.5) continue;                          // steeper than 30°: nothing to stand on
+      const w = o.w0 + (o.w1 - o.w0) * t;
+      if (w < 0.0075 * s) continue;                               // too thin to hold a bird
+      let nx = -ty, ny = tx;
+      if (ny < 0) { nx = -nx; ny = -ny; }
+      const px = x + nx * w * 0.4, py = y + ny * w * 0.4;         // on top of the branch
+      if (hidden(px, py)) continue;
+      cand.push({ x: px, y: py, kind: 'branch', score: 1 + w / (0.02 * s) + (hidden(px, py + 0.016 * s) ? 0 : 0.5) });
+    }
+  }
+  F.forEach((m, i) => {
+    if (m.rx < 0.05 * s) return;
+    for (const f of [-0.35, 0, 0.35]) {
+      const x = m.x + f * m.rx, y = m.y + m.ry * Math.sqrt(1 - f * f) * 0.8;   // a little into the flowers, never floating
+      if (hidden(x, y, i + 1, 1.05) || hidden(x, y + 0.02 * s, i + 1, 1.05)) continue;
+      cand.push({ x, y, kind: 'bloom', score: 0.9 });
+    }
+  });
+  cand.sort((a, b) => b.score - a.score);
+  const out = [], gap = 0.045 * s;
+  for (const c of cand) {
+    const X = ox + c.x, Y = oy + c.y;
+    if (X < 0.03 || X > A - 0.03 || Y > 0.95) continue;
+    if (out.some(p => Math.hypot(p.x - X, p.y - Y) < gap)) continue;
+    out.push({ x: X, y: Y, kind: c.kind, bird: null });
+    if (out.length >= 18) break;
+  }
+  return out;
+}
+
+const Life = {
+  init() {
+    this.buf = new Float32Array(256 * 8);
+    this.birds = []; this.ants = []; this.crawlers = []; this.perches = [];
+  },
+  resize(L) {
+    this.L = L;
+    this.birds = []; this.ants = []; this.crawlers = []; this.perches = []; this.trunk = null;
+    const geo = L.tree && L.tree.geo;
+    if (!geo) return;
+    const [ox, oy] = L.treeBase, s = L.treeS, k = Math.max(s, 0.85);
+    this.perches = findPerches(geo, s, ox, oy, L.A);
+    const T = geo.trunk;
+    this.trunk = { x0: ox + T.x0, y0: oy + T.y0, cx: ox + T.cx, cy: oy + T.cy, x1: ox + T.x1, y1: oy + T.y1, w0: T.w0, w1: T.w1 };
+    this.trunkLen = Math.hypot(T.x1 - T.x0, T.y1 - T.y0);
+    this.birdSize = 0.058 * k; this.antSize = 0.012 * k; this.ladySize = 0.019 * k; this.beetleSize = 0.021 * k;
+    const n = Math.min(L.landscape ? 4 : 3, this.perches.length);
+    for (let i = 0; i < n; i++) {
+      const b = { sp: i % 2, face: Math.random() < 0.5 ? 1 : -1, x: 0, y: 0, st: 'away', wait: 2 + i * 2, perch: null, pose: 'idle', poseT: 0, then: null,
+        att: 0, tilt: 0, ph: Math.random() * 6.283, next: 1, stay: 4 + Math.random() * 9, hopT: 0, bob: 0 };
+      if (i < n - 1) { const p = this.freePerch(); if (p) this.sit(b, p); }   // most are home already when the page opens
+      this.birds.push(b);
+    }
+    for (let i = 0; i < 9; i++) {
+      const up = i % 3 !== 2;
+      this.ants.push({ dir: up ? 1 : -1, t: Math.random() * 0.9, ph: Math.random() * 6.283, sp: 0.85 + Math.random() * 0.35, pause: 0, wait: 0,
+        carry: !up && Math.random() < 0.65, cool: 0, crumb: Math.random() * 6.283 });
+    }
+    this.crawlers.push({ kind: 'lady', t: 0.55, v: 0.35, hd: 0.4, sp: 0.0032, pause: 0, flyIn: 18 + Math.random() * 20, fly: null });
+    this.crawlers.push({ kind: 'beetle', t: 0.24, v: 0.05, hd: -0.3, sp: 0.0022, pause: 1, flyIn: Infinity, fly: null });
+  },
+
+  /* ------------------------------ birds ------------------------------ */
+  freePerch(near) {
+    const free = this.perches.filter(p => !p.bird);
+    if (!free.length) return null;
+    if (near) {
+      const close = free.filter(p => { const d = Math.hypot(p.x - near[0], p.y - near[1]); return d > 0.04 && d < 0.35; });
+      if (close.length) return close[(Math.random() * close.length) | 0];
+    }
+    return free[(Math.random() * free.length) | 0];
+  },
+  sit(b, p) {
+    b.perch = p; p.bird = b; b.x = p.x; b.y = p.y; b.st = 'perch'; b.att = 1; b.tilt = 0;
+    b.pose = 'idle'; b.poseT = 0; b.then = null; b.next = 0.5 + Math.random() * 1.5; b.stay = 5 + Math.random() * 9;
+  },
+  // fly to (tx, ty) along an arc and settle on `land` (a perch), or vanish off-screen when there is none
+  flyTo(b, tx, ty, land, speed, mode, airborne) {
+    if (b.perch) { b.perch.bird = null; b.perch = null; }
+    if (land) land.bird = b;
+    const dx = tx - b.x, dy = ty - b.y, d = Math.hypot(dx, dy);
+    let cx, cy;
+    if (mode === 'return') { cx = tx + (b.x - tx) * 0.4; cy = ty + 0.1; }                       // swoop down onto the perch
+    else if (mode === 'leave') { cx = b.x + dx * 0.3; cy = Math.max(b.y, ty) + 0.04; }           // climb away
+    else { cx = b.x + dx * 0.5 + (Math.random() - 0.5) * d * 0.25; cy = Math.max(b.y, ty) + Math.min(0.12, 0.03 + d * 0.3); }
+    b.fl = { x0: b.x, y0: b.y, cx, cy, x1: tx, y1: ty, t: 0, dur: Math.max(0.45, d * 1.15 / speed), land, mode, fromPerch: !airborne && b.att > 0 };
+    b.face = dx >= 0 ? 1 : -1;
+    if (airborne) { b.st = 'fly'; b.pose = 'up'; }
+    else { b.st = 'takeoff'; b.pose = 'crouch'; b.poseT = 0.09; }
+  },
+  leave(b, speed) {
+    const A = this.L.A, r = Math.random();
+    const [tx, ty] = r < 0.45 ? [A * (0.2 + Math.random() * 0.5), 1.12] : r < 0.75 ? [-0.08, 0.62 + Math.random() * 0.3] : [A + 0.08, 0.6 + Math.random() * 0.35];
+    this.flyTo(b, tx, ty, null, speed, 'leave', b.st === 'fly' || b.st === 'play');
+  },
+  comeBack(b) {
+    const p = this.freePerch();
+    if (!p) { b.wait = 3; return; }
+    const A = this.L.A, r = Math.random();
+    const [sx, sy] = r < 0.4 ? [p.x + (Math.random() - 0.5) * 0.6, 1.1] : r < 0.7 ? [-0.08, 0.65 + Math.random() * 0.25] : [A + 0.08, 0.62 + Math.random() * 0.3];
+    b.x = sx; b.y = sy; b.att = 0;
+    this.flyTo(b, p.x, p.y, p, 0.36, 'return', true);
+  },
+  // two birds take off together and chase each other round a little loop above the crown, then settle again
+  play(a, c) {
+    const G = { cx: (a.x + c.x) / 2, cy: Math.max(a.y, c.y) + 0.07, dur: 2.4 + Math.random() * 1.4, R: 0.045 + Math.random() * 0.02,
+      w: (Math.random() < 0.5 ? 1 : -1) * 2 * Math.PI / (1.1 + Math.random() * 0.4) };
+    [a, c].forEach((b, i) => {
+      if (b.perch) { b.perch.bird = null; b.perch = null; }
+      Object.assign(b, { st: 'play', game: G, gph: i * Math.PI * 0.85, gx: b.x, gy: b.y, gt: -i * 0.25, pose: 'crouch', then: null, poseT: 0 });
+    });
+  },
+  decide(b) {
+    b.stay = 6 + Math.random() * 10;
+    const r = Math.random();
+    const mates = this.birds.filter(o => o !== b && o.st === 'perch' && Math.hypot(o.x - b.x, o.y - b.y) < 0.5);
+    if (r < 0.24 && mates.length) return this.play(b, mates[(Math.random() * mates.length) | 0]);
+    if (r < 0.5) return this.leave(b, 0.42);
+    const p = this.freePerch([b.x, b.y]);
+    if (p) this.flyTo(b, p.x, p.y, p, 0.3, 'flit');
+  },
+  // a click or tap near the tree: birds close by take fright, the ladybird takes off
+  poke(x, y) {
+    for (const b of this.birds) if (b.st === 'perch' && Math.hypot(b.x - x, b.y + 0.012 - y) < 0.1) this.leave(b, 0.5);
+    for (const c of this.crawlers) if (c.kind === 'lady' && !c.fly && this.trunk) {
+      const [cx, cy] = this.trunkAt(c.t, c.v);
+      if (Math.hypot(cx - x, cy - y) < 0.06) c.flyIn = 0;
+    }
+  },
+  updateBird(b, dt, S) {
+    const night = S.night > 0.6;
+    if (b.st === 'away') {
+      b.wait -= night ? dt * 4 : dt;                    // home to roost when it gets dark
+      if (b.wait <= 0) { if (REDUCED) b.wait = 5; else this.comeBack(b); }
+      return;
+    }
+    if (b.st === 'perch') {
+      if (b.bob > 0) b.bob = Math.max(0, b.bob - dt);
+      if (b.hopT > 0) b.hopT = Math.max(0, b.hopT - dt);
+      if (b.poseT > 0) {
+        b.poseT -= dt;
+        if (b.poseT <= 0) { b.pose = 'idle'; const f = b.then; b.then = null; if (f) f(); }
+      }
+      if (night) { if (b.poseT <= 0 && b.hopT <= 0) b.pose = 'sleep'; return; }
+      if (b.pose === 'sleep') { b.pose = 'idle'; b.next = 0.3; }
+      b.next -= dt; b.stay -= dt;
+      if (b.next <= 0 && b.poseT <= 0 && b.hopT <= 0) {
+        b.next = 0.6 + Math.random() * 2;
+        const r = Math.random();
+        if (r < 0.26) { b.face = -b.face; b.bob = 0.1; }                                       // look the other way
+        else if (r < 0.5) { b.pose = 'peck'; b.poseT = 0.2; if (Math.random() < 0.5) b.then = () => { b.pose = 'peck'; b.poseT = 0.18; }; }
+        else if (r < 0.68) { b.pose = 'crouch'; b.poseT = 0.1; b.then = () => { b.hopT = 0.28; if (Math.random() < 0.5) b.face = -b.face; }; }
+        else if (r < 0.78) { b.pose = 'spread'; b.poseT = 0.14; b.then = () => { b.pose = 'spread'; b.poseT = 0.12; }; }   // shake out the wings
+      }
+      if (b.stay <= 0 && b.poseT <= 0 && b.hopT <= 0 && !REDUCED) this.decide(b);
+      return;
+    }
+    if (b.st === 'takeoff') {
+      b.poseT -= dt;
+      if (b.poseT <= 0) { b.st = 'fly'; b.pose = 'up'; }
+      return;
+    }
+    if (b.st === 'play') {
+      const G = b.game;
+      b.gt += dt;
+      const t = b.gt;
+      if (t < 0) return;                                 // the second bird gives chase a moment later
+      const th = t * G.w + b.gph;
+      const cx = G.cx + Math.sin(t * 0.9) * 0.05, cy = G.cy + Math.sin(t * 1.7) * 0.02;
+      const k = easeIO(Math.min(1, t / 0.45));
+      const nx = b.gx + (cx + Math.cos(th) * G.R - b.gx) * k, ny = b.gy + (cy + Math.sin(th) * G.R * 0.55 - b.gy) * k;
+      const vx = nx - b.x, vy = ny - b.y;
+      b.x = nx; b.y = ny;
+      if (Math.abs(vx) > 1e-5) b.face = vx > 0 ? 1 : -1;
+      b.tilt = clampTilt(vx, vy);
+      b.ph += dt * 6.283 * 12; b.pose = Math.sin(b.ph) > 0 ? 'up' : 'down';
+      b.att = Math.max(0, 1 - t / 0.15);
+      if (t > G.dur) {
+        const p = Math.random() < 0.25 ? null : this.freePerch([b.x, b.y]);
+        if (p) this.flyTo(b, p.x, p.y, p, 0.3, 'flit', true); else this.leave(b, 0.4);
+      }
+      return;
+    }
+    // flying along an arc
+    const f = b.fl;
+    f.t += dt;
+    const u = Math.min(1, f.t / f.dur);
+    const e = f.mode === 'leave' ? u * u : f.mode === 'return' ? 1 - (1 - u) * (1 - u) : easeIO(u);
+    const w = 1 - e;
+    const x = w * w * f.x0 + 2 * w * e * f.cx + e * e * f.x1, y = w * w * f.y0 + 2 * w * e * f.cy + e * e * f.y1;
+    const vx = 2 * w * (f.cx - f.x0) + 2 * e * (f.x1 - f.cx), vy = 2 * w * (f.cy - f.y0) + 2 * e * (f.y1 - f.cy);
+    b.x = x; b.y = y;
+    if (Math.abs(vx) > 1e-4) b.face = vx > 0 ? 1 : -1;
+    b.tilt = clampTilt(vx, vy);
+    // still riding the branch for a moment after leaving it, and again just before touching down
+    b.att = Math.max(f.fromPerch ? 1 - f.t / 0.15 : 0, f.land ? 1 - (f.dur - f.t) / 0.15 : 0, 0);
+    const long = f.mode !== 'flit';
+    b.ph += dt * 6.283 * 11;
+    if (f.land && u > 0.82) b.pose = 'spread';                                         // braking to land
+    else if (long && f.t % 0.62 > 0.44) b.pose = 'down';                                // bounding flight: a beat of gliding
+    else b.pose = Math.sin(b.ph) > 0 ? 'up' : 'down';
+    if (u >= 1) {
+      if (f.land) { this.sit(b, f.land); b.bob = 0.14; }
+      else { b.st = 'away'; b.wait = 6 + Math.random() * 10; }
+    }
+  },
+  putBird(b, S, P, B, c) {
+    const fg = S.fgOff;
+    let fx = b.x + fg[0], fy = b.y + fg[1];
+    if (b.att > 0) { const d = P.swayAt('tree', fx, fy, S, fg); fx += d[0] * b.att; fy += d[1] * b.att; }
+    if (b.hopT > 0) { const u = 1 - b.hopT / 0.28; fy += 4 * u * (1 - u) * this.birdSize * 0.2; }
+    if (b.bob > 0) fy -= Math.sin(Math.PI * b.bob / 0.14) * this.birdSize * 0.04;
+    const sz = this.birdSize, th = b.tilt, right = b.face > 0, off = FEET * sz, o = c * 8;
+    B[o] = fx + (right ? -1 : 1) * Math.sin(th) * off; B[o + 1] = fy + Math.cos(th) * off;
+    B[o + 2] = sz; B[o + 3] = right ? th : Math.PI - th;
+    B[o + 4] = 1; B[o + 5] = 8 + b.sp * 8 + BIRD_CELL[b.pose]; B[o + 6] = right ? 1 : -1; B[o + 7] = 2;
+  },
+
+  /* ------------------------------ bugs on the trunk ------------------------------ */
+  // a point on the bark: t up the trunk (0 at the roots, 1 at the fork), v across it (-1 left edge … 1 right edge)
+  trunkAt(t, v) {
+    const o = this.trunk, [x, y, tx, ty] = quadAt(o, t), w = (o.w0 + (o.w1 - o.w0) * t) / 2;
+    return [x + ty * v * w, y - tx * v * w, tx, ty];
+  },
+  antLane(a, t) { return (a.dir > 0 ? -0.05 : 0.28) + 0.07 * Math.sin(t * 38 + a.ph); },
+  updateAnts(dt) {
+    const speed = 0.013 / this.trunkLen, A = this.ants;
+    for (const a of A) {
+      if (a.wait > 0) {                                  // in among the branches, or home under the grass
+        a.wait -= dt;
+        if (a.wait <= 0) { a.dir = -a.dir; a.carry = a.dir < 0 && Math.random() < 0.65; }
+        continue;
+      }
+      if (a.cool > 0) a.cool -= dt;
+      if (a.pause > 0) a.pause -= dt;
+      else {
+        a.t += a.dir * a.sp * speed * dt;
+        if (Math.random() < dt * 0.12) a.pause = 0.25 + Math.random() * 0.7;
+      }
+      if (a.t > 0.93) { a.t = 0.93; a.wait = 1.5 + Math.random() * 4; }
+      if (a.t < -0.05) { a.t = -0.05; a.wait = 1 + Math.random() * 3.5; }
+    }
+    for (let i = 0; i < A.length; i++) for (let j = i + 1; j < A.length; j++) {   // ants meeting on the trail stop to touch antennae
+      const a = A[i], b = A[j];
+      if (a.dir !== b.dir && a.wait <= 0 && b.wait <= 0 && a.cool <= 0 && b.cool <= 0 && Math.abs(a.t - b.t) < 0.012) { a.pause = b.pause = 0.55; a.cool = b.cool = 4; }
+    }
+  },
+  updateCrawler(c, dt, S) {
+    const halfW = (t) => (this.trunk.w0 + (this.trunk.w1 - this.trunk.w0) * t) / 2;
+    if (c.fly) {
+      c.fly.t += dt;
+      if (c.fly.t >= c.fly.dur) { c.t = c.fly.to[0]; c.v = c.fly.to[1]; c.fly = null; c.pause = 1 + Math.random(); }
+      return;
+    }
+    if (c.kind === 'lady' && S.night > 0.6) return;       // the ladybird sleeps; the beetle is out at night
+    c.flyIn -= dt;
+    if (c.flyIn <= 0 && !REDUCED) {                       // open the wing cases and hop to another spot on the bark
+      c.fly = { t: 0, dur: 1.1, from: [c.t, c.v], to: [0.15 + Math.random() * 0.6, -0.3 + Math.random() * 0.9] };
+      c.flyIn = 22 + Math.random() * 26;
+      return;
+    }
+    if (c.pause > 0) { c.pause -= dt; return; }
+    if (Math.random() < dt * 0.22) { c.pause = 0.8 + Math.random() * 2.5; return; }
+    c.hd += (Math.random() - 0.5) * 3 * dt;
+    // stay on the open bark: above the grass, below the fork, clear of the boy's shoulder
+    if (c.t < 0.18) c.hd = turnToward(c.hd, 0, dt * 2.5);
+    else if (c.t > 0.78) c.hd = turnToward(c.hd, Math.PI, dt * 2.5);
+    if (c.v < -0.35) c.hd = turnToward(c.hd, Math.PI / 2, dt * 2.5);
+    else if (c.v > 0.7) c.hd = turnToward(c.hd, -Math.PI / 2, dt * 2.5);
+    c.t += Math.cos(c.hd) * c.sp * dt / this.trunkLen;
+    c.v += Math.sin(c.hd) * c.sp * dt / halfW(c.t);
+  },
+
+  update(dt, S, P) {
+    if (!this.trunk) { P.setParticles('life', this.buf, 0); return; }
+    const pp = FX.pp, pv = FX.pv;
+    if (pp && Math.hypot(pv[0], pv[1]) > 0.005) {         // a quick pointer sweep near a bird startles it
+      for (const b of this.birds) if (b.st === 'perch' && Math.hypot(b.x - pp[0], b.y + 0.012 - pp[1]) < 0.05) this.leave(b, 0.5);
+    }
+    for (const b of this.birds) this.updateBird(b, dt, S);
+    this.updateAnts(dt);
+    for (const c of this.crawlers) this.updateCrawler(c, dt, S);
+
+    const B = this.buf, fg = S.fgOff;
+    let n = 0;
+    const put = (x, y, size, rot, alpha, cell, flip) => {
+      const o = n * 8;
+      B[o] = x + fg[0]; B[o + 1] = y + fg[1]; B[o + 2] = size; B[o + 3] = rot; B[o + 4] = alpha; B[o + 5] = cell; B[o + 6] = flip; B[o + 7] = 2;
+      n++;
+    };
+    for (const a of this.ants) {
+      if (a.wait > 0) continue;
+      const alpha = smoothstep(-0.05, 0, a.t) * (1 - smoothstep(0.86, 0.93, a.t));
+      if (alpha <= 0.01) continue;
+      const [x, y] = this.trunkAt(a.t, this.antLane(a, a.t)), t2 = a.t + 0.004 * a.dir;
+      const [x2, y2] = this.trunkAt(t2, this.antLane(a, t2));
+      const hd = Math.atan2(y2 - y, x2 - x), walking = a.pause <= 0;
+      put(x, y, this.antSize, hd - Math.PI / 2, alpha, ANT + (walking ? (Math.floor(S.time * 10 + a.ph) & 1) : 0), 1);
+      if (a.carry) put(x + Math.cos(hd) * this.antSize * 0.42, y + Math.sin(hd) * this.antSize * 0.42, this.antSize * 0.75, a.crumb, alpha, 0, 0.7);
+    }
+    for (const c of this.crawlers) {
+      const big = c.kind === 'lady' ? this.ladySize : this.beetleSize;
+      if (c.fly) {
+        const u = c.fly.t / c.fly.dur, e = easeIO(u);
+        const [x0, y0] = this.trunkAt(c.fly.from[0], c.fly.from[1]), [x1, y1, tx, ty] = this.trunkAt(c.fly.to[0], c.fly.to[1]);
+        const lift = Math.sin(Math.PI * u);
+        const x = x0 + (x1 - x0) * e + ty * lift * 0.03, y = y0 + (y1 - y0) * e - tx * lift * 0.03 + lift * 0.01;
+        put(x, y, big * (1 + 0.5 * lift), Math.atan2(y1 - y0, x1 - x0) - Math.PI / 2 + Math.sin(S.time * 30) * 0.08, 1, LADY_OPEN, 1);
+        continue;
+      }
+      const [x, y, tx, ty] = this.trunkAt(c.t, c.v);
+      const dx = Math.cos(c.hd) * tx + Math.sin(c.hd) * ty, dy = Math.cos(c.hd) * ty - Math.sin(c.hd) * tx;
+      const moving = c.pause <= 0 && !(c.kind === 'lady' && S.night > 0.6);
+      put(x, y, big, Math.atan2(dy, dx) - Math.PI / 2 + (moving ? Math.sin(S.time * 14 + c.t * 40) * 0.07 : 0), 1, c.kind === 'lady' ? LADY : BEETLE, 1);
+    }
+    for (const b of this.birds) if (b.st !== 'away') { this.putBird(b, S, P, B, n); n++; }
+    P.setParticles('life', B, n);
+  },
+};
+
+/* ---- hunt.js ---- */
+/* =====================================================================
+   hunt.js — the page under the painting: "a Bug Bounty Hunter", drawn as a page of Ram's sketchbook
+   that comes alive (from his concept sketch). Pencil doodles are redrawn every frame with a hand-made
+   wobble that "boils" a few times a second, like drawn animation:
+   · a stick man with a bug net stands on a ledge that runs into the code monster — a craggy heap of
+     falling 0s and 1s with two eyes, a toothy mouth and a CTF flag on top — which keeps spitting bugs;
+   · he swings at them, now and then overreaches, tumbles down the arrow into the "fell" panel ("ugh"),
+     dusts himself off and climbs back up;
+   · visitors can catch bugs too: click or tap one and it is circled in red pencil, named, and tallied.
+     Poke the stick man and he falls; poke the monster and it spits; click the flag for… a flag.
+   Title, list and closing line are real HTML laid over the drawing; this only draws and places them.
+   It runs only while the section is on screen.
+   ===================================================================== */
+const HUNT_FONT = '"Reenie Beanie", "Comic Sans MS", cursive';
+const BUG_NAMES = ['XSS', 'IDOR', 'SSRF', 'CSRF', 'SQLi', 'open redirect', 'broken access control', 'race condition',
+  'info leak', 'path traversal', 'XXE', 'subdomain takeover', 'CORS misconfig', 'clickjacking'];
+const CODE_GLYPHS = '01010110100101101001$#%~';
+const HUNT_FLAG = 'flag{st1ck_m4n_n3v3r_qu1ts}';
+
+function hrand(a, b) {                     // a small integer hash → [0, 1): stable wobble per point and boil frame
+  let h = Math.imul(a | 0, 374761393) ^ Math.imul(b | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function mixRGB(a, b, t) {
+  const p = (s, i) => parseInt(s.slice(1 + i * 2, 3 + i * 2), 16);
+  return `rgb(${[0, 1, 2].map(i => Math.round(p(a, i) + (p(b, i) - p(a, i)) * t)).join(',')})`;
+}
+const bez3 = (p, t) => {                   // cubic Bézier point
+  const u = 1 - t;
+  return [u * u * u * p[0][0] + 3 * u * u * t * p[1][0] + 3 * u * t * t * p[2][0] + t * t * t * p[3][0],
+          u * u * u * p[0][1] + 3 * u * u * t * p[1][1] + 3 * u * t * t * p[2][1] + t * t * t * p[3][1]];
+};
+
+/* ---- the stick man: joints in units of his height, y up, feet at the origin ---- */
+const MAN = {
+  stand:  { head: [0.03, 0.9], neck: [0.02, 0.78], hip: [0, 0.44], eL: [-0.1, 0.62], hL: [-0.12, 0.47], eR: [0.13, 0.67], hR: [0.22, 0.6],
+            kL: [-0.07, 0.22], fL: [-0.11, 0], kR: [0.06, 0.22], fR: [0.11, 0], net: 1.05 },
+  windup: { head: [-0.01, 0.9], neck: [0, 0.78], hip: [0, 0.44], eL: [-0.12, 0.64], hL: [-0.05, 0.52], eR: [0.03, 0.92], hR: [-0.05, 1.02],
+            kL: [-0.09, 0.22], fL: [-0.14, 0], kR: [0.07, 0.21], fR: [0.12, 0], net: 2.4 },
+  strike: { head: [0.09, 0.87], neck: [0.07, 0.76], hip: [0.01, 0.43], eL: [-0.08, 0.6], hL: [-0.17, 0.55], eR: [0.21, 0.7], hR: [0.33, 0.63],
+            kL: [-0.06, 0.2], fL: [-0.13, 0], kR: [0.1, 0.22], fR: [0.17, 0], net: -0.2 },
+  reach:  { head: [0.22, 0.79], neck: [0.17, 0.69], hip: [0.04, 0.42], eL: [-0.07, 0.75], hL: [-0.13, 0.88], eR: [0.32, 0.66], hR: [0.45, 0.58],
+            kL: [-0.04, 0.2], fL: [-0.12, 0], kR: [0.12, 0.27], fR: [0.21, 0.13], net: -0.55 },
+  flail:  { head: [0, 0.9], neck: [0, 0.78], hip: [0, 0.44], eL: [-0.17, 0.86], hL: [-0.21, 1.01], eR: [0.16, 0.87], hR: [0.23, 1.0],
+            kL: [-0.11, 0.25], fL: [-0.21, 0.11], kR: [0.1, 0.25], fR: [0.19, 0.07], net: 1.7 },
+  // flat on his back, head to the left, one arm up — "ugh" (origin under his middle)
+  lie:    { head: [-0.42, 0.1], neck: [-0.3, 0.09], hip: [0.06, 0.07], eL: [-0.24, 0.26], hL: [-0.19, 0.42], eR: [-0.13, 0.04], hR: [0.0, 0.02],
+            kL: [0.25, 0.15], fL: [0.43, 0.04], kR: [0.27, 0.05], fR: [0.46, 0.01], net: 0.12 },
+};
+const JOINTS = ['head', 'neck', 'hip', 'eL', 'hL', 'eR', 'hR', 'kL', 'fL', 'kR', 'fR'];
+function mixPose(a, b, t) {
+  const o = {};
+  for (const j of JOINTS) o[j] = [a[j][0] + (b[j][0] - a[j][0]) * t, a[j][1] + (b[j][1] - a[j][1]) * t];
+  o.net = a.net + (b.net - a.net) * t;
+  return o;
+}
+function walkPose(ph) {
+  const s = Math.sin(ph), c = Math.cos(ph);
+  return { head: [0.05, 0.9], neck: [0.04, 0.78], hip: [0.01, 0.44 + 0.015 * Math.abs(c)], eL: [-0.05 - 0.07 * s, 0.62], hL: [-0.05 - 0.13 * s, 0.48],
+    eR: [0.07, 0.66], hR: [0.09, 0.74], kL: [0.02 + 0.07 * s, 0.22], fL: [0.15 * s, 0.05 * Math.max(0, c)], kR: [0.02 - 0.07 * s, 0.22],
+    fR: [-0.15 * s, 0.05 * Math.max(0, -c)], net: 2.5 };
+}
+
+const Hunt = {
+  init() {
+    this.el = document.querySelector('.hunt');
+    if (!this.el) return;
+    this.cv = this.el.querySelector('.hunt__scene');
+    this.g = this.cv.getContext('2d');
+    this.tear = this.el.querySelector('.hunt__tear path');
+    this.live = this.el.querySelector('.hunt__live');
+    this.t = 0; this.last = 0; this.boil = 0; this.on = false; this.reveal = 0; this.drawn = false;
+    this.bugs = []; this.pops = []; this.swish = []; this.tally = 0; this.nextSpit = 1; this.mouth = 0; this.blink = 0; this.nextBlink = 3;
+    this.bubble = 0; this.hint = 0; this.interacted = false; this.ptr = null; this.reduced = REDUCED;
+    this.man = { st: 'idle', t: 0, misses: 0, pose: MAN.stand, face: 1, x: 0, y: 0, rot: 0, net: null, cool: 1.5 };
+    this.layout();
+    if ('ResizeObserver' in window) new ResizeObserver(() => this.layout()).observe(this.el);
+    else addEventListener('resize', () => this.layout());
+    if ('IntersectionObserver' in window) {
+      new IntersectionObserver((es) => {
+        const e = es[0];
+        this.on = e.isIntersecting;
+        if (e.isIntersecting && e.intersectionRatio > 0.22 && !this.drawn) { this.drawn = true; this.el.classList.add('is-drawn'); }
+        if (this.on) this.kick();
+      }, { threshold: [0, 0.22, 0.5] }).observe(this.el);
+    } else { this.on = true; this.drawn = true; this.el.classList.add('is-drawn'); }
+    this.cv.addEventListener('pointermove', (e) => { this.ptr = [e.offsetX, e.offsetY]; });
+    this.cv.addEventListener('pointerleave', () => { this.ptr = null; });
+    this.cv.addEventListener('click', (e) => this.poke(e.offsetX, e.offsetY));
+    if (document.fonts && document.fonts.load) document.fonts.load(`40px ${HUNT_FONT}`).then(() => { this.fontOK = true; this.layout(); }, () => {});
+    this._frame = (now) => this.frame(now);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && this.on) this.kick(); });
+    this.kick();
+    try { console.log('%cpsst — the monster is guarding a flag. go get it.', 'font: 15px cursive; color: #c0392b'); } catch (e) { /* ignore */ }
+  },
+  kick() { if (!this.running) { this.running = true; this.last = 0; requestAnimationFrame(this._frame); } },
+
+  /* ------------------------------ layout ------------------------------ */
+  layout() {
+    const W = this.el.clientWidth, H = this.el.clientHeight;
+    if (!W || !H) return;
+    const coarse = matchMedia('(pointer: coarse)').matches;
+    const dpr = Math.min(window.devicePixelRatio || 1, coarse ? 1.5 : 2);   // pencil stays crisp enough; phones redraw a lot less
+    this.dpr = dpr; this.W = W; this.H = H;
+    this.cv.width = Math.round(W * dpr); this.cv.height = Math.round(H * dpr);
+    const wide = W / H >= 1.1;
+    const L = { W, H, wide };
+    const titleEl = this.el.querySelector('.hunt__title'), alsoEl = this.el.querySelector('.hunt__also');
+    const em = (el) => el.scrollWidth / (parseFloat(getComputedStyle(el).fontSize) || 1);   // text width per pixel of type size
+    if (wide) {
+      const u = Math.min(W / 1440, H / 860);
+      L.u = u;
+      L.ledgeY = H * 0.56;
+      const mw = Math.min(W * 0.3, H * 0.54), mh = H * 0.7;
+      L.mon = { x0: W * 0.955 - mw, y0: L.ledgeY - mh * 0.6, w: mw, h: mh };     // its jaw at the ledge: the ledge is its tongue
+      L.title = { x: W * 0.25, y: H * 0.07, size: Math.max(46, 104 * u) };
+      const room = L.mon.x0 - W * 0.09;
+      L.title.size = Math.min(L.title.size, room / (em(titleEl) || 7));
+      L.title.x = Math.max(W * 0.06, Math.min(L.title.x, L.mon.x0 - em(titleEl) * L.title.size - W * 0.03));
+      L.man = { x: W * 0.235, h: H * 0.2 };
+      L.panel = { x0: W * 0.1, y0: H * 0.67, w: Math.max(190, H * 0.3), h: H * 0.18 };
+      L.list = { x: W * 0.37, y: H * 0.65, size: Math.max(27, 44 * u) };
+      L.also = { x: W * 0.1, y: H * 0.88, size: Math.max(32, 62 * u) };
+      L.also.size = Math.min(L.also.size, (L.mon.x0 - L.also.x - W * 0.02) / (em(alsoEl) || 12));
+      L.bugK = 1;
+    } else {
+      const u = Math.min(W / 420, H / 900);
+      L.u = u;
+      L.ledgeY = H * 0.42;
+      const mw = W * 0.44, mh = H * 0.3;
+      L.mon = { x0: W * 0.98 - mw, y0: L.ledgeY - mh * 0.6, w: mw, h: mh };
+      L.title = { x: W * 0.07, y: H * 0.03, size: Math.max(36, 66 * u) };
+      L.title.size = Math.min(L.title.size, W * 0.86 / (em(titleEl) || 7));
+      L.man = { x: W * 0.2, h: H * 0.115 };
+      L.panel = { x0: W * 0.07, y0: H * 0.52, w: W * 0.46, h: H * 0.13 };
+      L.list = { x: W * 0.07, y: H * 0.685, size: Math.max(24, 30 * u) };
+      L.also = { x: W * 0.07, y: H * 0.835, size: Math.max(28, 44 * u) };
+      L.bugK = 0.8;
+    }
+    L.ledgeX0 = L.man.x - L.man.h * 0.3;
+    L.tongue = [L.mon.x0 + L.mon.w * 0.06, L.ledgeY];
+    const p = L.panel, cx = p.x0 + p.w * 0.5;
+    // the arrow: from under his feet, down and round into the top of the "fell" box
+    L.arrow = [[L.ledgeX0 + L.man.h * 0.06, L.ledgeY + 10 * L.u], [L.ledgeX0 - L.man.h * 0.55, L.ledgeY + (p.y0 - L.ledgeY) * 0.75],
+      [cx - p.w * 0.35, p.y0 - (p.y0 - L.ledgeY) * 0.35], [cx, p.y0 - 4]];
+    L.lieAt = [cx + p.w * 0.06, p.y0 + p.h * 0.8];
+    this.L = L;
+    this.px = Math.max(0.85, L.u * 1.15);               // pencil weight
+    this.jit = 0.9 * Math.max(0.8, L.u);                // wobble
+    this.monster();
+    if (this.man.st === 'idle' || !this.man.x) { this.man.x = L.man.x; this.man.y = L.ledgeY; }
+    // place the real text
+    const st = this.el.style;
+    st.setProperty('--title-x', L.title.x + 'px'); st.setProperty('--title-y', L.title.y + 'px'); st.setProperty('--title-size', L.title.size + 'px');
+    st.setProperty('--list-x', L.list.x + 'px'); st.setProperty('--list-y', L.list.y + 'px'); st.setProperty('--list-size', L.list.size + 'px');
+    st.setProperty('--also-x', L.also.x + 'px'); st.setProperty('--also-y', L.also.y + 'px'); st.setProperty('--also-size', L.also.size + 'px');
+    st.setProperty('--also-w', (W * 0.86) + 'px');
+    this.el.classList.add('is-laid');
+    this.el.classList.toggle('is-tall', !wide);
+    // the torn top edge of the page
+    if (this.tear) {
+      const svg = this.tear.ownerSVGElement, hh = 26, pts = [];
+      svg.setAttribute('viewBox', `0 0 ${W} ${hh}`);
+      let x = 0, k = 0;
+      while (x < W) { pts.push(`${x.toFixed(1)},${(8 + hrand(k, 3) * 12 + (k % 2) * 4).toFixed(1)}`); x += 5 + hrand(k, 7) * 14; k++; }
+      pts.push(`${W},${(10 + hrand(k, 3) * 10).toFixed(1)}`);
+      this.tear.setAttribute('d', `M0,${hh} L${pts.join(' L')} L${W},${hh} Z`);
+    }
+  },
+  // the monster: a craggy heap with stepped (pixel) edges on its left, round bulges on its right and drips
+  // below; its tongue is the ledge the stick man stands on
+  monster() {
+    const M = this.L.mon, P = (u, v) => [M.x0 + u * M.w, M.y0 + v * M.h];
+    const shape = [[0.42, 0], [0.56, 0.08], [0.61, 0.15], [0.74, 0.19], [0.82, 0.29], [0.95, 0.36], [0.97, 0.45], [0.91, 0.51], [1, 0.58],
+      [0.97, 0.66], [0.9, 0.73], [0.86, 0.8], [0.79, 0.84], [0.74, 0.9], [0.7, 1], [0.66, 0.9], [0.58, 0.86], [0.51, 0.95], [0.46, 0.85],
+      [0.36, 0.8], [0.27, 0.73], [0.19, 0.67], [0.12, 0.63], [0.06, 0.6], [0.11, 0.56], [0.11, 0.49], [0.19, 0.49], [0.19, 0.4],
+      [0.27, 0.4], [0.27, 0.3], [0.34, 0.3], [0.34, 0.2], [0.38, 0.2], [0.38, 0.09]];
+    this.mon = { pts: shape.map(([u, v]) => P(u, v)), P };
+    const path = new Path2D();
+    this.mon.pts.forEach(([x, y], i) => (i ? path.lineTo(x, y) : path.moveTo(x, y)));
+    path.closePath();
+    this.mon.path = path;
+    this.mon.eyes = [P(0.42, 0.37), P(0.7, 0.37)];
+    this.mon.eyeR = [M.w * 0.075, M.h * 0.065];
+    this.mon.flag = P(0.42, -0.13);
+    // code rain columns
+    const colW = Math.max(20, 32 * this.L.u), lineH = colW * 1.3;
+    this.rain = { colW, lineH, cols: [] };
+    for (let x = M.x0 + colW * 0.5; x < M.x0 + M.w; x += colW) {
+      const glyphs = [];
+      for (let i = 0; i < 40; i++) glyphs.push(CODE_GLYPHS[(Math.random() * CODE_GLYPHS.length) | 0]);
+      this.rain.cols.push({ x: x + (Math.random() - 0.5) * colW * 0.3, sp: lineH * (0.6 + Math.random() * 0.9), off: Math.random() * 100, glyphs, a: 0.35 + Math.random() * 0.4 });
+    }
+    this.glyphCache = null;
+  },
+
+  /* ------------------------------ pencil ------------------------------ */
+  // a pencil line through pts: two passes, every point nudged by a wobble that changes each boil frame;
+  // `upto` draws only the first part (so lines can draw themselves in); `curve` smooths through midpoints
+  line(pts, o = {}) {
+    const g = this.g, n = pts.length;
+    if (n < 2) return;
+    const m = o.upto === undefined ? n : Math.max(0, Math.min(n, Math.ceil(n * o.upto)));
+    if (m < 2) return;
+    const seed = o.seed || 1, jit = (o.jit === undefined ? 1 : o.jit) * this.jit, b = this.boilKey;
+    g.strokeStyle = o.color || this.ink;
+    g.lineCap = 'round'; g.lineJoin = 'round';
+    for (let pass = 0; pass < 2; pass++) {
+      const k = seed * 131 + pass * 977 + b;
+      g.beginPath();
+      let px, py;
+      for (let i = 0; i < m; i++) {
+        const x = pts[i][0] + (hrand(k, i * 2) - 0.5) * 2 * jit, y = pts[i][1] + (hrand(k, i * 2 + 1) - 0.5) * 2 * jit;
+        if (!i) g.moveTo(x, y);
+        else if (o.curve && i < m - 1) g.quadraticCurveTo(px, py, (px + x) / 2, (py + y) / 2);
+        else if (o.curve) { g.quadraticCurveTo(px, py, (px + x) / 2, (py + y) / 2); g.lineTo(x, y); }
+        else g.lineTo(x, y);
+        px = x; py = y;
+      }
+      if (o.closed && m === n) g.closePath();
+      g.lineWidth = (o.w || 1.6) * this.px * (pass ? 0.55 : 1);
+      g.globalAlpha = (o.alpha === undefined ? 1 : o.alpha) * (pass ? 0.38 : 0.9);
+      g.stroke();
+    }
+    g.globalAlpha = 1;
+  },
+  seg(x0, y0, x1, y1, step = 22) {          // a straight stroke, broken into points so it wobbles by hand
+    const n = Math.max(2, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / step) + 1), out = [];
+    for (let i = 0; i < n; i++) out.push([x0 + (x1 - x0) * i / (n - 1), y0 + (y1 - y0) * i / (n - 1)]);
+    return out;
+  },
+  oval(cx, cy, rx, ry, turns = 1.08, rot = 0, a0 = 0.7) {   // a hand-drawn loop that overshoots its start a little
+    const n = Math.max(12, Math.ceil((rx + ry) * 0.35)), out = [];
+    for (let i = 0; i <= n * turns; i++) {
+      const a = a0 + i / n * 6.283, x = Math.cos(a) * rx, y = Math.sin(a) * ry;
+      out.push([cx + x * Math.cos(rot) - y * Math.sin(rot), cy + x * Math.sin(rot) + y * Math.cos(rot)]);
+    }
+    return out;
+  },
+  text(s, x, y, size, o = {}) {
+    const g = this.g;
+    g.font = o.mono ? `${size * 0.62}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace` : `${size}px ${HUNT_FONT}`;
+    g.textAlign = o.align || 'left'; g.textBaseline = o.base || 'alphabetic';
+    g.fillStyle = o.color || this.ink; g.globalAlpha = o.alpha === undefined ? 0.92 : o.alpha;
+    g.fillText(s, x, y);
+    g.globalAlpha = 1;
+  },
+
+  /* ------------------------------ the stick man ------------------------------ */
+  // feet at (x, y), height h, pose joints (y up); face mirrors him; rot tumbles him around his middle
+  drawMan(x, y, h, P, o = {}) {
+    const f = o.face || 1, rot = o.rot || 0, c = Math.cos(rot), s = Math.sin(rot), mid = 0.45;
+    const J = (p) => {
+      let px = p[0] * f * h, py = (p[1] - (rot ? mid : 0)) * h;
+      if (rot) { const rx = px * c - py * s, ry = px * s + py * c; px = rx; py = ry + mid * h; }
+      return [x + px, y - py];
+    };
+    const al = o.alpha === undefined ? 1 : o.alpha, dash = o.dashed, g = this.g, w = 1.9;
+    if (dash) g.setLineDash([5 * this.px, 6 * this.px]);
+    const head = J(P.head), neck = J(P.neck), hip = J(P.hip);
+    const lim = (a, b, cc, sd) => this.line([a, b, cc], { w, alpha: al, seed: sd, jit: 0.8 });
+    this.line(this.oval(head[0], head[1], h * 0.1, h * 0.1), { w, alpha: al, seed: 11 });
+    this.line(this.seg(neck[0], neck[1], hip[0], hip[1], h * 0.12), { w, alpha: al, seed: 12 });
+    lim(neck, J(P.eL), J(P.hL), 13); lim(neck, J(P.eR), J(P.hR), 14);
+    lim(hip, J(P.kL), J(P.fL), 15); lim(hip, J(P.kR), J(P.fR), 16);
+    if (dash) g.setLineDash([]);
+    // the bug net: a pole from his right hand, a hoop with a mesh
+    if (!dash && P.net !== undefined && !o.noNet) {
+      const hand = J(P.hR), a = (f > 0 ? P.net : Math.PI - P.net) + rot;
+      const L = h * 0.5, hx = hand[0] + Math.cos(a) * L, hy = hand[1] - Math.sin(a) * L, r = h * 0.13;
+      this.line(this.seg(hand[0], hand[1], hx - Math.cos(a) * r, hy + Math.sin(a) * r, h * 0.12), { w: 1.7, alpha: al, seed: 17 });
+      const cx = hx, cy = hy;
+      this.line(this.oval(cx, cy, r, r * 0.92, 1.06, -a), { w: 1.7, alpha: al, seed: 18 });
+      const g2 = this.g;
+      g2.save(); g2.beginPath(); g2.arc(cx, cy, r * 0.95, 0, 6.283); g2.clip();
+      for (let i = -2; i <= 2; i++) {          // the mesh, turned with the hoop
+        const d = i * r * 0.38, ca = Math.cos(-a), sa = Math.sin(-a);
+        this.line([[cx + ca * d - sa * -r, cy + sa * d + ca * -r], [cx + ca * d - sa * r, cy + sa * d + ca * r]], { w: 0.9, alpha: al * 0.55, seed: 20 + i, jit: 0.5 });
+        this.line([[cx + ca * -r - sa * d, cy + sa * -r + ca * d], [cx + ca * r - sa * d, cy + sa * r + ca * d]], { w: 0.9, alpha: al * 0.55, seed: 30 + i, jit: 0.5 });
+      }
+      g2.restore();
+      this.man.hoop = [cx, cy, r];
+    }
+  },
+  updateMan(dt) {
+    const M = this.man, L = this.L, h = L.man.h;
+    M.t += dt;
+    const shoulder = [M.x + 0.02 * h, L.ledgeY - 0.78 * h];
+    switch (M.st) {
+      case 'idle': {
+        M.pose = mixPose(MAN.stand, MAN.windup, 0.06 + 0.06 * Math.sin(this.t * 1.7));
+        M.cool -= dt;
+        if (M.cool <= 0) {                     // a bug in reach? take a swing
+          const reach = h * 0.75;
+          const bug = this.bugs.find(b => b.st === 'fly' && b.x > M.x - h * 0.1 && Math.hypot(b.x - shoulder[0], b.y - shoulder[1]) < reach * 1.15 && b.x - shoulder[0] < reach);
+          if (bug) { M.st = 'windup'; M.t = 0; M.prey = bug; }
+        }
+        break;
+      }
+      case 'windup':
+        M.pose = mixPose(MAN.stand, MAN.windup, easeIO(Math.min(1, M.t / 0.2)));
+        if (M.t >= 0.2) { M.st = 'strike'; M.t = 0; M.hit = null; }
+        break;
+      case 'strike': {
+        const k = Math.min(1, M.t / 0.17);
+        M.pose = mixPose(MAN.windup, MAN.strike, easeIO(k));
+        if (!M.hit && M.hoop) {                // the hoop sweeps through the air: anything inside is caught (mostly)
+          const [cx, cy, r] = M.hoop;
+          const b = this.bugs.find(bb => bb.st === 'fly' && Math.hypot(bb.x - cx, bb.y - cy) < r * 1.35);
+          if (b && Math.random() < 0.72) { b.st = 'netted'; b.t = 0; M.hit = b; }
+        }
+        if (k >= 1) {
+          M.st = 'follow'; M.t = 0;
+          if (M.hit) { M.misses = 0; this.pop(M.hit.name, M.hit.x, M.hit.y - 20 * this.L.u, false); }
+          else {
+            M.misses++;
+            this.swish.push({ x: M.hoop ? M.hoop[0] : M.x + h * 0.4, y: M.hoop ? M.hoop[1] : L.ledgeY - h * 0.5, t: 0 });
+            if (M.misses >= 4 || Math.random() < 0.08) { M.st = 'slip'; M.t = 0; M.misses = 0; }
+          }
+        }
+        break;
+      }
+      case 'follow':
+        M.pose = mixPose(MAN.strike, MAN.stand, easeIO(Math.min(1, M.t / 0.45)));
+        if (M.t >= 0.45) { M.st = 'idle'; M.t = 0; M.cool = 0.9 + Math.random() * 1.6; if (M.hit) { M.hit.st = 'gone'; M.hit = null; } }
+        break;
+      case 'slip':                            // overreached: wobble on the edge… and over he goes
+        M.pose = mixPose(MAN.strike, MAN.reach, easeIO(Math.min(1, M.t / 0.3)));
+        M.x = L.man.x + Math.sin(M.t * 30) * h * 0.015;
+        if (M.t >= 0.55) { M.st = 'fall'; M.t = 0; }
+        break;
+      case 'fall': {                          // down the arrow, tumbling
+        const k = Math.min(1, M.t / 0.95), A = L.arrow;
+        const start = [L.man.x, L.ledgeY], p = k < 0.15 ? [start[0] + (A[0][0] - start[0]) * k / 0.15, start[1] + (A[0][1] - start[1]) * (k / 0.15) ** 2] : bez3(A, (k - 0.15) / 0.85);
+        M.x = p[0]; M.y = p[1]; M.rot = -k * Math.PI * 2.5; M.pose = MAN.flail;
+        if (k >= 1) { M.st = 'land'; M.t = 0; M.rot = 0; }
+        break;
+      }
+      case 'land': {
+        const k = Math.min(1, M.t / 0.22);
+        M.x = L.arrow[3][0] + (L.lieAt[0] - L.arrow[3][0]) * k; M.y = L.arrow[3][1] + (L.lieAt[1] - L.arrow[3][1]) * k * k;
+        M.pose = MAN.lie;
+        if (k >= 1) { M.st = 'ugh'; M.t = 0; }
+        break;
+      }
+      case 'ugh':
+        M.pose = MAN.lie; M.x = L.lieAt[0]; M.y = L.lieAt[1];
+        if (M.t >= 2.4) { M.st = 'getup'; M.t = 0; }
+        break;
+      case 'getup':
+        M.pose = mixPose(MAN.lie, MAN.stand, easeIO(Math.min(1, M.t / 0.45)));
+        if (M.t >= 0.5) { M.st = 'climb'; M.t = 0; }
+        break;
+      case 'climb': {                         // back up the arrow, net over his shoulder
+        const dur = 2.6, k = Math.min(1, M.t / dur), A = L.arrow, start = [L.man.x, L.ledgeY];
+        let p, q;
+        if (k < 0.12) { const u = k / 0.12; p = [L.lieAt[0] + (A[3][0] - L.lieAt[0]) * u, L.lieAt[1] + (A[3][1] - L.lieAt[1]) * u]; q = A[3]; }
+        else if (k < 0.88) { const u = 1 - (k - 0.12) / 0.76; p = bez3(A, u); q = bez3(A, Math.max(0, u - 0.02)); }
+        else { const u = (k - 0.88) / 0.12; p = [A[0][0] + (start[0] - A[0][0]) * u, A[0][1] + (start[1] - A[0][1]) * u]; q = start; }
+        M.face = q[0] >= p[0] ? 1 : -1;
+        M.x = p[0]; M.y = p[1]; M.pose = walkPose(M.t * 9);
+        if (k >= 1) { M.st = 'idle'; M.t = 0; M.face = 1; M.x = L.man.x; M.y = L.ledgeY; M.cool = 1.2; }
+        break;
+      }
+    }
+    if (M.st === 'idle' || M.st === 'windup' || M.st === 'strike' || M.st === 'follow') { M.x = L.man.x; M.y = L.ledgeY; }
+  },
+
+  /* ------------------------------ bugs ------------------------------ */
+  spit() {                                 // the monster opens up and out flies a bug
+    const L = this.L, u = L.u;
+    const mx = this.mon.P(0.3, 0.6);
+    this.mouthT = 0.45;
+    const sp = (70 + Math.random() * 55) * Math.max(0.7, u);
+    this.bugs.push({ st: 'fly', x: mx[0], y: mx[1], vx: -sp, vy: -sp * (0.2 + Math.random() * 0.5), sp, t: 0, ph: Math.random() * 6.283,
+      size: (13 + Math.random() * 5) * Math.max(0.75, u) * L.bugK, trail: [], trailT: 0, hops: 2 + ((Math.random() * 3) | 0), way: null,
+      name: BUG_NAMES[(Math.random() * BUG_NAMES.length) | 0], seed: (Math.random() * 1e6) | 0, alpha: 1 });
+  },
+  wayFor(b) {                              // somewhere in the open air left of the monster, above the ledge
+    const L = this.L;
+    if (b.hops-- <= 0) return Math.random() < 0.6 ? [-80, L.H * (0.1 + Math.random() * 0.35)] : this.mon.P(0.3, 0.6);
+    return [L.W * 0.04 + Math.random() * (L.mon.x0 - L.W * 0.08), L.H * 0.06 + Math.random() * (L.ledgeY - L.man.h * 0.35 - L.H * 0.06)];
+  },
+  updateBugs(dt) {
+    const L = this.L, max = L.wide ? 7 : 5;
+    this.nextSpit -= dt;
+    const flying = this.bugs.filter(b => b.st === 'fly').length;
+    if (this.nextSpit <= 0 && flying < max && this.reveal > 0.6) { this.spit(); this.nextSpit = 1.6 + Math.random() * 1.8; }
+    for (let i = 0; i < this.bugs.length; i++) {
+      const b = this.bugs[i];
+      b.t += dt;
+      if (b.st === 'gone') { this.bugs.splice(i--, 1); continue; }
+      if (b.st === 'netted') { if (this.man.hoop) { b.x = this.man.hoop[0] + Math.sin(b.t * 40) * 2; b.y = this.man.hoop[1] + 2; } continue; }
+      if (b.st === 'caught') { b.alpha = Math.max(0, 1 - Math.max(0, b.t - 0.7) / 0.5); if (b.t > 1.2) b.st = 'gone'; continue; }
+      if (!b.way) b.way = this.wayFor(b);
+      const dx = b.way[0] - b.x, dy = b.way[1] - b.y, d = Math.hypot(dx, dy);
+      if (d < 30) {
+        if (b.way[0] < 0) { b.st = 'gone'; continue; }
+        const mouth = this.mon.P(0.3, 0.6);
+        if (Math.hypot(b.way[0] - mouth[0], b.way[1] - mouth[1]) < 2) { b.st = 'gone'; this.mouthT = 0.3; continue; }   // back home
+        b.way = this.wayFor(b);
+      }
+      // steer: turn toward the waypoint, flutter sideways, shy away from the pointer a little
+      let ax = dx / (d || 1) * b.sp - b.vx, ay = dy / (d || 1) * b.sp - b.vy;
+      if (this.ptr) {
+        const px = b.x - this.ptr[0], py = b.y - this.ptr[1], pd = Math.hypot(px, py);
+        if (pd < 70 && pd > 1) { ax += px / pd * 260; ay += py / pd * 260; }
+      }
+      b.vx += ax * Math.min(1, dt * 2.2); b.vy += ay * Math.min(1, dt * 2.2);
+      const fl = Math.sin(b.t * 7 + b.ph) * 38;
+      b.x += (b.vx + -b.vy / (b.sp || 1) * fl) * dt; b.y += (b.vy + b.vx / (b.sp || 1) * fl) * dt;
+      b.trailT += dt;
+      if (b.trailT > 0.045) { b.trailT = 0; b.trail.push([b.x, b.y]); if (b.trail.length > 16) b.trail.shift(); }
+    }
+  },
+  drawBug(b) {
+    const g = this.g, s = b.size, dir = Math.atan2(b.vy, b.vx), al = b.alpha;
+    // dotted trail behind it
+    if (b.st === 'fly' && b.trail.length > 2) {
+      g.setLineDash([7 * this.px, 7 * this.px]); g.lineDashOffset = -this.t * 30;
+      g.strokeStyle = this.ink; g.lineWidth = 1.5 * this.px; g.lineCap = 'round';
+      for (let i = 1; i < b.trail.length; i++) {
+        g.globalAlpha = (i / b.trail.length) * 0.7 * al;
+        g.beginPath(); g.moveTo(b.trail[i - 1][0], b.trail[i - 1][1]); g.lineTo(b.trail[i][0], b.trail[i][1]); g.stroke();
+      }
+      g.setLineDash([]); g.globalAlpha = 1;
+    }
+    if (this.night > 0.3) {                // at night they glow like fireflies
+      const back = [b.x - Math.cos(dir) * s, b.y - Math.sin(dir) * s], gr = g.createRadialGradient(back[0], back[1], 0, back[0], back[1], s * 2.6);
+      gr.addColorStop(0, `rgba(226,255,150,${0.55 * this.night * al})`); gr.addColorStop(1, 'rgba(226,255,150,0)');
+      g.fillStyle = gr; g.fillRect(back[0] - s * 3, back[1] - s * 3, s * 6, s * 6);
+    }
+    g.save(); g.translate(b.x, b.y); g.rotate(dir);
+    const flap = b.st === 'fly' ? Math.abs(Math.sin(b.t * 32 + b.ph)) : 0.5;
+    const save = this.boilKey; this.boilKey = save + b.seed;
+    // wings: two loops above the back, beating
+    this.line(this.oval(-s * 0.2, -s * (0.75 + 0.35 * flap), s * 0.55, s * (0.28 + 0.5 * flap), 1.05, -0.35), { w: 1.2, alpha: 0.8 * al, seed: 3, jit: 0.4 });
+    this.line(this.oval(s * 0.25, -s * (0.7 + 0.3 * flap), s * 0.45, s * (0.24 + 0.45 * flap), 1.05, 0.35), { w: 1.2, alpha: 0.8 * al, seed: 4, jit: 0.4 });
+    // body and its stripes, head, feelers
+    g.fillStyle = this.paperRGB; g.globalAlpha = al; g.beginPath(); g.ellipse(-s * 0.15, 0, s * 0.95, s * 0.6, 0, 0, 6.283); g.fill(); g.globalAlpha = 1;
+    this.line(this.oval(-s * 0.15, 0, s * 0.95, s * 0.6), { w: 1.5, alpha: al, seed: 5, jit: 0.4 });
+    for (let k = -1; k <= 1; k++) this.line([[-s * 0.15 + k * s * 0.42, -s * 0.5], [-s * 0.2 + k * s * 0.42, s * 0.5]], { w: 1.2, alpha: 0.75 * al, seed: 6 + k, jit: 0.3 });
+    this.line(this.oval(s * 1.05, 0, s * 0.33, s * 0.33), { w: 1.4, alpha: al, seed: 9, jit: 0.3 });
+    this.line([[s * 1.3, -s * 0.15], [s * 1.75, -s * 0.6], [s * 1.95, -s * 0.55]], { w: 1, alpha: 0.8 * al, seed: 10, jit: 0.3 });
+    this.line([[s * 1.3, s * 0.1], [s * 1.8, s * 0.35], [s * 2, s * 0.25]], { w: 1, alpha: 0.8 * al, seed: 11, jit: 0.3 });
+    this.boilKey = save;
+    g.restore();
+    if (b.st === 'caught') {               // circled in red pencil
+      const k = Math.min(1, b.t / 0.3), r = s * 2.4;
+      this.line(this.oval(b.x, b.y, r, r * 0.85, 1.15 * k), { w: 2, color: this.red, alpha: 0.9, seed: 40 });
+    }
+  },
+
+  // the monster's code, each glyph drawn once into a little image and stamped (much cheaper than text every frame)
+  glyphSprites(lineH, color) {
+    const key = `${lineH}|${color}|${this.dpr}|${this.fontOK ? 1 : 0}`;
+    if (this.glyphCache && this.glyphCache.key === key) return this.glyphCache.map;
+    const map = {}, size = lineH, px = Math.ceil(size * 1.2 * this.dpr);
+    for (const ch of new Set(CODE_GLYPHS)) {
+      const c = document.createElement('canvas');
+      c.width = px; c.height = px;
+      const g = c.getContext('2d');
+      g.scale(this.dpr, this.dpr);
+      g.font = `${size}px ${HUNT_FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = color;
+      g.fillText(ch, px / (2 * this.dpr), px / (2 * this.dpr));
+      map[ch] = c;
+    }
+    this.glyphCache = { key, map };
+    return map;
+  },
+
+  /* ------------------------------ the monster ------------------------------ */
+  drawMonster() {
+    const g = this.g, M = this.mon, L = this.L, rv = this.reveal;
+    const breathe = 1 + Math.sin(this.t * 1.3) * 0.006, cx = L.mon.x0 + L.mon.w * 0.5, cy = L.mon.y0 + L.mon.h;
+    g.save(); g.translate(cx, cy); g.scale(breathe, breathe); g.translate(-cx, -cy);
+    // the code it is made of, falling slowly inside its outline
+    if (rv > 0.15) {
+      g.save(); g.clip(M.path);
+      const R = this.rain, sprites = this.glyphSprites(R.lineH, this.night > 0.5 ? this.codeNight : this.ink);
+      for (const c of R.cols) {
+        const off = (this.t * c.sp + c.off * R.lineH) % R.lineH, base = Math.floor((this.t * c.sp) / R.lineH + c.off);
+        for (let y = L.mon.y0 - R.lineH + off, j = 0; y < L.mon.y0 + L.mon.h + R.lineH; y += R.lineH, j++) {
+          const sp = sprites[c.glyphs[(base - j + 4000) % c.glyphs.length]];
+          g.globalAlpha = c.a * Math.min(1, (rv - 0.15) * 2) * (0.55 + 0.45 * hrand(j, this.boil + c.x | 0));
+          g.drawImage(sp, c.x - sp.width / (2 * this.dpr), y - sp.height / (2 * this.dpr), sp.width / this.dpr, sp.height / this.dpr);
+        }
+      }
+      g.globalAlpha = 1;
+      g.restore();
+    }
+    const k = Math.min(1, rv * 1.6), round = M.pts.slice(0, 24), steps = M.pts.slice(23).concat([M.pts[0]]);
+    this.line(round, { w: 2.2, upto: Math.min(1, k * 1.6), seed: 50, jit: 1.1, curve: true });
+    this.line(steps, { w: 2.2, upto: Math.max(0, k * 2.6 - 1.6), seed: 51, jit: 1.1 });
+    // eyes — the left an O, the right crossed out, both following whatever is moving
+    if (rv > 0.5) {
+      const al = Math.min(1, (rv - 0.5) * 3), [ex, ey] = M.eyeR;
+      const look = this.ptr || (this.man.st === 'idle' ? [this.man.x, this.L.ledgeY - this.L.man.h * 0.6] : [this.man.x, this.man.y]);
+      const blink = this.blink > 0 ? Math.max(0.08, Math.abs(Math.cos(this.blink * Math.PI / 0.16))) : 1;
+      M.eyes.forEach(([x, y], i) => {
+        g.fillStyle = this.paperRGB; g.globalAlpha = al; g.beginPath(); g.ellipse(x, y, ex, ey * blink, 0, 0, 6.283); g.fill(); g.globalAlpha = 1;
+        this.line(this.oval(x, y, ex, ey * blink), { w: 2, alpha: al, seed: 60 + i });
+        if (blink > 0.5) {
+          const dx = look[0] - x, dy = look[1] - y, d = Math.hypot(dx, dy) || 1;
+          const px = x + dx / d * ex * 0.42, py = y + dy / d * ey * 0.42;
+          g.fillStyle = this.ink; g.globalAlpha = al * 0.9; g.beginPath(); g.ellipse(px, py, ex * 0.3, ey * 0.32, 0, 0, 6.283); g.fill(); g.globalAlpha = 1;
+        }
+        if (i === 1) this.line([[x - ex * 1.15, y + ey * 1.1], [x + ex * 1.15, y - ey * 1.1]], { w: 1.9, alpha: al, seed: 64 });
+      });
+    }
+    // the mouth: two rows of teeth that part when it spits
+    if (rv > 0.4) {
+      const al = Math.min(1, (rv - 0.4) * 3), open = this.mouth, n = 9;
+      const a = M.P(0.17, 0.585), b2 = M.P(0.88, 0.585), tooth = L.mon.h * 0.035, gap = L.mon.h * (0.006 + 0.03 * open);
+      const top = [], bot = [];
+      for (let i = 0; i <= n * 2; i++) {
+        const u = i / (n * 2), x = a[0] + (b2[0] - a[0]) * u, y = a[1] + (b2[1] - a[1]) * u - Math.sin(u * Math.PI) * L.mon.h * 0.025;
+        top.push([x, y - gap + (i % 2 ? tooth : 0)]);
+        bot.push([x, y + gap - (i % 2 ? 0 : tooth) + tooth * 0.4]);
+      }
+      if (open > 0.05) {
+        g.save(); g.beginPath(); top.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); bot.slice().reverse().forEach(([x, y]) => g.lineTo(x, y)); g.clip();
+        g.fillStyle = this.paperRGB; g.fillRect(a[0] - 10, a[1] - L.mon.h * 0.1, b2[0] - a[0] + 20, L.mon.h * 0.2);
+        const step = 5 * Math.max(0.8, L.u);
+        for (let x = a[0] - L.mon.h * 0.1; x < b2[0] + 10; x += step) this.line([[x, a[1] + L.mon.h * 0.08], [x + L.mon.h * 0.1, a[1] - L.mon.h * 0.08]], { w: 1, alpha: 0.6 * open * al, seed: 72 + ((x / step) | 0), jit: 0.6 });
+        g.restore();
+      }
+      this.line(top, { w: 1.9, alpha: al, seed: 70 }); this.line(bot, { w: 1.9, alpha: al, seed: 71 });
+    }
+    g.restore();
+    // the flag on top, flapping
+    if (rv > 0.7) {
+      const al = Math.min(1, (rv - 0.7) * 4), [fx, fy] = M.flag, top = M.pts[0], fw = L.mon.w * 0.2, fh = L.mon.h * 0.055;
+      this.line(this.seg(top[0], top[1], fx, fy, 14), { w: 1.8, alpha: al, seed: 80 });
+      const flag = [];
+      for (let i = 0; i <= 8; i++) {
+        const u = i / 8, wave = Math.sin(this.t * 5 - u * 5) * fh * 0.22 * u;
+        flag.push([fx + u * fw, fy + wave + (i === 8 ? fh * 0.5 : 0)]);
+      }
+      for (let i = 8; i >= 0; i--) { const u = i / 8, wave = Math.sin(this.t * 5 - u * 5) * fh * 0.22 * u; flag.push([fx + u * fw * (i === 8 ? 0.82 : 1), fy + fh + wave - (i === 8 ? fh * 0.5 : 0)]); }
+      this.line(flag, { w: 1.6, alpha: al, seed: 81 });
+      this.text('flag', fx + fw * 0.46, fy + fh * 0.68, fh * 0.85, { align: 'center', alpha: 0.8 * al });
+      if (this.bubble > 0) {                   // you found it
+        // a speech bubble beside the flag (to its left: there is no room above it), its tail pointing at the flag
+        const bh = 40 * Math.max(0.8, L.u), size = bh * 0.62;
+        g.font = `${size * 0.62}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+        const bw = g.measureText(HUNT_FLAG).width + bh * 0.9, bx = Math.max(6, fx - bw - bh * 0.6), by = Math.max(6, fy - bh * 0.1);
+        const k = Math.min(1, this.bubble / 0.4), tip = [fx - 4, by + bh * 0.5];
+        g.fillStyle = this.paperRGB; g.globalAlpha = k; g.fillRect(bx, by, bw, bh); g.globalAlpha = 1;
+        this.line([[bx, by], [bx + bw, by], [bx + bw, by + bh * 0.3], tip, [bx + bw, by + bh * 0.62], [bx + bw, by + bh], [bx, by + bh], [bx, by]], { w: 1.6, alpha: k, seed: 82 });
+        this.text(HUNT_FLAG, bx + bw / 2, by + bh * 0.64, size, { align: 'center', color: this.red, alpha: k, mono: true });
+      }
+    }
+  },
+
+  /* ------------------------------ the rest of the page's doodles ------------------------------ */
+  drawLedge() {
+    const L = this.L, rv = this.reveal, [tx, ty] = L.tongue, x0 = L.ledgeX0;
+    const k = Math.min(1, Math.max(0, rv * 1.8 - 0.1));
+    this.line(this.seg(x0, L.ledgeY, tx, ty, 26), { w: 2.1, upto: k, seed: 90 });
+    // the tongue thickens into the monster's jaw
+    const under = this.seg(x0 + (tx - x0) * 0.78, L.ledgeY + 1, tx, ty + 7 * Math.max(0.8, L.u), 22);
+    this.line(under, { w: 1.6, upto: Math.max(0, k * 2 - 1), seed: 91, alpha: 0.85 });
+  },
+  drawArrowAndPanel() {
+    const L = this.L, rv = this.reveal, A = L.arrow, p = L.panel;
+    const k = Math.max(0, Math.min(1, rv * 1.7 - 0.45));
+    if (k <= 0) return;
+    // the arrow: a hand-drawn double line ending in a head
+    const left = [], right = [], n = 22, wd = 7 * Math.max(0.8, L.u);
+    for (let i = 0; i <= n; i++) {
+      const t = i / n, [x, y] = bez3(A, t), [x2, y2] = bez3(A, Math.min(1, t + 0.01)), [x1, y1] = bez3(A, Math.max(0, t - 0.01));
+      const dx = x2 - x1, dy = y2 - y1, d = Math.hypot(dx, dy) || 1, nx = -dy / d, ny = dx / d;
+      left.push([x + nx * wd, y + ny * wd]); right.push([x - nx * wd, y - ny * wd]);
+    }
+    this.line(left.slice(0, n - 1), { w: 1.6, upto: k, seed: 100, curve: true });
+    this.line(right.slice(0, n - 1), { w: 1.6, upto: k, seed: 101, curve: true });
+    if (k > 0.95) {
+      const [hx, hy] = A[3], s = wd * 2.4;
+      this.line([[hx - s, hy - s * 1.1], [hx, hy + 2], [hx + s, hy - s * 1.1]], { w: 1.8, seed: 102 });
+    }
+    // the "fell" box
+    const kp = Math.max(0, Math.min(1, rv * 1.6 - 0.6));
+    if (kp <= 0) return;
+    const r = 18 * Math.max(0.7, L.u), x0 = p.x0, y0 = p.y0, x1 = p.x0 + p.w, y1 = p.y0 + p.h, box = [];
+    const corner = (cx, cy, a0) => { for (let i = 0; i <= 4; i++) { const a = a0 + i / 4 * Math.PI / 2; box.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]); } };
+    corner(x1 - r, y0 + r, -Math.PI / 2); corner(x1 - r, y1 - r, 0); corner(x0 + r, y1 - r, Math.PI / 2); corner(x0 + r, y0 + r, Math.PI);
+    box.push(box[0]);
+    const pts = [];
+    for (let i = 0; i < box.length - 1; i++) { const s = this.seg(box[i][0], box[i][1], box[i + 1][0], box[i + 1][1], 26); pts.push(...s.slice(0, -1)); }
+    pts.push(box[box.length - 1]);
+    this.line(pts, { w: 1.8, upto: kp, seed: 110 });
+    if (kp > 0.9) {
+      const fs = p.h * 0.36;
+      this.text('fell', x0 + p.w * 0.36, y0 + fs * 1.05, fs, { align: 'center' });
+      const M = this.man, here = M.st === 'land' || M.st === 'ugh' || M.st === 'getup';
+      if (!here) this.drawMan(L.lieAt[0], L.lieAt[1], L.man.h * 0.72, MAN.lie, { dashed: true, alpha: 0.4 });   // his outline, where he always lands
+      if (M.st === 'ugh') {
+        const h = L.man.h * 0.72, hx = L.lieAt[0] - h * 0.42, hy = L.lieAt[1] - h * 0.1;
+        this.text('ugh', hx + h * 0.32, hy - h * 0.18, h * 0.3, { alpha: Math.min(1, M.t * 3) });
+        for (let i = 0; i < 3; i++) {          // seeing stars
+          const a = this.t * 3 + i * 2.09, sx = hx + Math.cos(a) * h * 0.22, sy = hy - h * 0.2 + Math.sin(a) * h * 0.07, ss = h * 0.04;
+          this.line([[sx - ss, sy], [sx + ss, sy]], { w: 1.1, seed: 120 + i }); this.line([[sx, sy - ss], [sx, sy + ss]], { w: 1.1, seed: 123 + i });
+        }
+      }
+    }
+  },
+  drawLabelAndTally() {
+    const L = this.L, rv = this.reveal;
+    if (rv > 0.8) {                          // "stick man", pointing at him
+      const h = L.man.h, al = Math.min(1, (rv - 0.8) * 5);
+      const lx = L.wide ? L.man.x - h * 0.95 : L.man.x + h * 0.95, ly = L.wide ? L.ledgeY - h * 0.05 : L.ledgeY + h * 0.42, size = Math.max(20, h * 0.2);
+      this.text('stick', lx, ly, size, { align: 'center', alpha: al });
+      this.text('man', lx + size * 0.6, ly + size * 0.78, size, { align: 'center', alpha: al });
+      if (this.man.st === 'idle' || this.man.st === 'windup' || this.man.st === 'strike' || this.man.st === 'follow' || this.man.st === 'slip') {
+        const from = L.wide ? [lx + size * 0.75, ly - size * 0.55] : [lx - size * 0.6, ly - size * 0.7], to = L.wide ? [L.man.x - h * 0.12, L.ledgeY - h * 0.42] : [L.man.x + h * 0.08, L.ledgeY - h * 0.12];
+        this.line(this.seg(from[0], from[1], to[0], to[1], 14), { w: 1.4, alpha: al * 0.8, seed: 130 });
+      }
+    }
+    if (this.tally > 0) {                    // the visitor's catches, as tally marks under the list
+      const lst = this.el.querySelector('.hunt__list'), rect = lst ? lst.getBoundingClientRect() : null, own = this.el.getBoundingClientRect();
+      let x = rect ? rect.left - own.left : L.list.x, y = rect ? rect.bottom - own.top + L.list.size * 0.9 : L.list.y + 200;
+      if (!L.wide) { x = L.panel.x0 + L.panel.w + L.W * 0.05; y = L.panel.y0 + L.panel.h * 0.45; }
+      const size = L.list.size * 0.9;
+      this.text('you caught', x, y, size, { color: this.blue });
+      let mx = L.wide ? x + size * 4.3 : x;
+      if (!L.wide) y += size * 1.1;
+      for (let i = 0; i < Math.min(this.tally, 40); i++) {
+        const grp = (i / 5) | 0, j = i % 5, gx = mx + grp * size * 1.25;
+        if (j < 4) this.line([[gx + j * size * 0.22, y - size * 0.7], [gx + j * size * 0.22 + 1, y + size * 0.05]], { w: 1.6, color: this.blue, seed: 140 + i });
+        else this.line([[gx - size * 0.12, y - size * 0.15], [gx + size * 0.82, y - size * 0.6]], { w: 1.6, color: this.blue, seed: 140 + i });
+      }
+    }
+    if (this.hint > 0 && !this.interacted) {     // a nudge to play along
+      const al = Math.min(1, this.hint * 2), x = L.wide ? L.W * 0.06 : L.W * 0.08, y = L.wide ? L.H * 0.33 : L.H * 0.17;
+      this.text(matchMedia('(hover: hover)').matches ? 'psst… click a bug' : 'psst… tap a bug', x, y, Math.max(22, 30 * L.u), { color: this.blue, alpha: al });
+    }
+  },
+  pop(name, x, y, mine) { this.pops.push({ name, x, y, t: 0, mine }); },
+  drawPops(dt) {
+    for (let i = 0; i < this.pops.length; i++) {
+      const p = this.pops[i];
+      p.t += dt;
+      if (p.t > 1.8) { this.pops.splice(i--, 1); continue; }
+      const al = Math.min(1, p.t * 5) * (1 - Math.max(0, p.t - 1.2) / 0.6), size = Math.max(22, 30 * this.L.u);
+      this.text(p.name + (p.mine ? '!' : ''), p.x, p.y - p.t * 26, size, { align: 'center', color: p.mine ? this.red : this.ink, alpha: al });
+    }
+    for (let i = 0; i < this.swish.length; i++) {   // a whiff: a couple of speed lines
+      const s = this.swish[i];
+      s.t += dt;
+      if (s.t > 0.45) { this.swish.splice(i--, 1); continue; }
+      const al = 1 - s.t / 0.45, r = 16 * Math.max(0.8, this.L.u);
+      for (let k = 0; k < 3; k++) this.line(this.seg(s.x - r * 1.4, s.y - r + k * r, s.x + r * 0.6, s.y - r * 0.7 + k * r, 10), { w: 1.2, alpha: al * 0.7, seed: 150 + k });
+    }
+  },
+
+  /* ------------------------------ input ------------------------------ */
+  poke(x, y) {
+    if (!this.L || this.reveal < 0.5) return;
+    this.interacted = true;
+    const L = this.L, M = this.man;
+    // a bug under the pointer: caught
+    let best = null, bd = Math.max(34, 40 * L.u);
+    for (const b of this.bugs) if (b.st === 'fly') { const d = Math.hypot(b.x - x, b.y - y); if (d < bd) { bd = d; best = b; } }
+    if (best) {
+      best.st = 'caught'; best.t = 0; this.tally++;
+      this.pop(best.name, best.x, best.y - best.size * 3, true);
+      if (this.live) this.live.textContent = `Caught one: ${best.name}. ${this.tally} so far.`;
+      return;
+    }
+    // the flag
+    const [fx, fy] = this.mon.flag, fw = L.mon.w * 0.2, fh = L.mon.h * 0.055;
+    if (x > fx - 10 && x < fx + fw + 10 && y > fy - 14 && y < fy + fh + 14) { this.bubble = 4; return; }
+    // the stick man himself: poke him and over he goes
+    if (M.st === 'idle' && Math.abs(x - M.x) < L.man.h * 0.3 && y > L.ledgeY - L.man.h * 1.05 && y < L.ledgeY + 6) { M.st = 'slip'; M.t = 0; return; }
+    // the monster: poke the code and it spits out a bug
+    if (this.g.isPointInPath(this.mon.path, x * this.dpr, y * this.dpr)) { this.spit(); this.blink = 0.16; return; }
+    this.swish.push({ x, y, t: 0 });
+  },
+
+  /* ------------------------------ frame ------------------------------ */
+  frame(now) {
+    if (!this.on || document.hidden) { this.running = false; return; }
+    requestAnimationFrame(this._frame);
+    const raw = this.last ? (now - this.last) / 1000 : 0;
+    const coarse = this.coarse === undefined ? (this.coarse = matchMedia('(pointer: coarse)').matches) : this.coarse;
+    if (coarse && raw < 0.028 && this.last) return;      // phones: thirty frames a second is plenty for pencil
+    this.last = now;
+    let dt = Math.min(0.05, raw);
+    if (this.reduced) dt *= 0.5;
+    this.t += dt;
+    if (this.drawn) this.reveal = Math.min(1, this.reveal + dt / (this.reduced ? 0.01 : 1.8));
+    if (this.reveal > 0.6 && !this.seeded) {
+      this.seeded = true;
+      for (let i = 0; i < 3; i++) {
+        this.spit();
+        const b = this.bugs[this.bugs.length - 1], L = this.L;
+        b.x = L.W * (0.12 + i * 0.2) + Math.random() * L.W * 0.08; b.y = L.H * (0.18 + Math.random() * 0.2); b.trail = [];
+      }
+    }
+    this.boil = this.reduced ? 0 : Math.floor(this.t * 8);
+    this.boilKey = this.boil * 7919;
+    this.night = (typeof App !== 'undefined' && App.S) ? App.S.night : 0;
+    this.ink = mixRGB('#3a3c43', '#dde3ee', this.night);
+    this.red = mixRGB('#c23a2c', '#ff9888', this.night);
+    this.blue = mixRGB('#24439c', '#a8bcff', this.night);
+    this.paperRGB = mixRGB('#f1f2ee', '#151b2c', this.night);
+    this.codeNight = mixRGB('#3a3c43', '#93d8ff', this.night);
+    this.mouthT = Math.max(0, (this.mouthT || 0) - dt);
+    this.mouth += ((this.mouthT > 0 ? 1 : 0) - this.mouth) * Math.min(1, dt * 14);
+    this.nextBlink -= dt;
+    if (this.nextBlink <= 0) { this.blink = 0.16; this.nextBlink = 2.5 + Math.random() * 4; }
+    if (this.blink > 0) this.blink = Math.max(0, this.blink - dt);
+    if (this.bubble > 0) this.bubble = Math.max(0, this.bubble - dt);
+    if (this.reveal >= 1 && this.hintAt === undefined) this.hintAt = this.t + 3.5;     // a nudge, a few seconds in, for a while
+    if (this.reveal >= 1 && !this.interacted) { const k = this.t - this.hintAt; this.hint = k < 0 ? 0 : Math.min(1, k / 0.6) * (k < 9 ? 1 : Math.max(0, 1 - (k - 9) / 0.6)); }
+    this.updateBugs(dt);
+    if (this.reveal > 0.55) this.updateMan(dt);
+
+    const g = this.g, L = this.L;
+    g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    g.clearRect(0, 0, L.W, L.H);
+    this.drawMonster();
+    this.drawLedge();
+    this.drawArrowAndPanel();
+    const M = this.man;
+    if (this.reveal > 0.55) {
+      const al = Math.min(1, (this.reveal - 0.55) * 4);
+      const lying = M.st === 'land' || M.st === 'ugh';
+      this.drawMan(M.x, M.y, L.man.h * (lying || M.st === 'getup' ? 0.72 : 1) * (M.st === 'climb' ? 0.86 + 0.14 * Math.min(1, M.t / 2.6) : 1),
+        M.pose, { face: M.face, rot: M.rot, alpha: al, noNet: lying });
+    }
+    this.drawLabelAndTally();
+    for (const b of this.bugs) this.drawBug(b);
+    this.drawPops(dt);
+  },
+};
+
 /* ---- sound.js ---- */
 /* =====================================================================
    sound.js — the forest ambience. Nothing is downloaded until sound starts.
@@ -3216,6 +4537,7 @@ const App = {
     if (params.has('night')) this.S.night = parseFloat(params.get('night'));   // preview a mid-transition frame
     this.applyNightToDom(this.S.night);
     FX.init();
+    Life.init();
     this.ft = [];
     if (typeof this.afterInit === 'function') this.afterInit();
     this.build(true);
@@ -3227,13 +4549,13 @@ const App = {
       this.S.parT[1] = (e.clientY / innerHeight) * 2 - 1;
     }, { passive: true });
     if ('IntersectionObserver' in window) {
-      new IntersectionObserver((es) => { this.visible = es[0].isIntersecting; }).observe(this.hero);
+      new IntersectionObserver((es) => { this.visible = es[0].isIntersecting && es[0].intersectionRatio > 0; }, { threshold: [0, 0.001] }).observe(this.hero);   // merely touching the edge of the screen doesn't count
     }
     this.last = performance.now();
     this.frames = 0;
     this._frame = (t) => this.frame(t);
     requestAnimationFrame(this._frame);
-    if (params.has('bench')) window.__bench = { App: this, FX, buildTree, buildBackdropBack, buildBackdropFront, buildMeadow, buildSkyDetail, paintClumpMass, makeView, PAL, mulberry32 };   // test hook, only with ?bench
+    if (params.has('bench')) window.__bench = { App: this, FX, Life, Hunt, buildTree, buildBackdropBack, buildBackdropFront, buildMeadow, buildSkyDetail, paintClumpMass, makeView, PAL, mulberry32 };   // test hook, only with ?bench
   },
   makePainter() {
     try {
@@ -3302,7 +4624,7 @@ const App = {
       P.setLayer('meadow', md.canvas, null, md.rect, { sway: [0.0026, 2, 0, 0] }); lap('meadow');
       const tr = L.train = buildTrain(k, L.via.trainH);
       P.setLayer('train', tr.canvas, tr.glow, tr.rect, { mode: 2, emit: [0.03, 1.0], clip: L.via.ends ? [L.via.x0 + 0.004, L.via.x1 - 0.004] : null });
-      if (!P.atlas) P.setAtlas(buildAtlas(), 4, 2);
+      if (!P.atlas) P.setAtlas(buildAtlas(), ATLAS_COLS, ATLAS_ROWS);
       lap('train+atlas');
       const boy = await boyJob;
       if (!alive()) return;
@@ -3327,6 +4649,7 @@ const App = {
     S.ground = L.ground;
     S.moon.r = L.moon.r;
     FX.resize(L);
+    Life.resize(L);
     this.boyReady = true;
     this.nextBlink = S.time + 2.5;
     this.ft.length = 0; this.sinceCommit = 0;
@@ -3441,6 +4764,7 @@ const App = {
         }
       }
       FX.update(dt, S, P);
+      Life.update(dt, S, P);
       if (typeof this.afterFrame === 'function') this.afterFrame(dt);
       P.render(S);
     }
@@ -3478,7 +4802,10 @@ App.afterInit = function () {
     if (over !== this.moonOver) { this.hero.style.cursor = over ? 'pointer' : ''; this.moonOver = over; }
     FX.pointer(x, y);
   }, { passive: true });
-  this.hero.addEventListener('click', (e) => { const [x, y] = toScene(e); if (this.overMoon(x, y)) this.toggleNight(); });
+  this.hero.addEventListener('click', (e) => {
+    const [x, y] = toScene(e);
+    if (this.overMoon(x, y)) this.toggleNight(); else Life.poke(x, y);   // a tap near the tree startles the birds
+  });
 };
 
 // one orchestrated entrance, once the whole painting is ready: it fades up, then the title is brushed in
@@ -3504,7 +4831,10 @@ App.afterFrame = function (dt) {
   S.moonHover += ((this.moonOver ? 1 : 0) - S.moonHover) * Math.min(1, dt * 6);
 };
 
-function boot() { App.init(); }
+function boot() {
+  App.init();
+  try { Hunt.init(); } catch (e) { console.error(e); }   // the sketchbook page below must never take the painting down with it
+}
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
 else boot();
 
