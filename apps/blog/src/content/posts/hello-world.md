@@ -6,7 +6,7 @@ tags: [meta]
 project: sneakyram-platform
 ---
 
-I'm Ram, a cybersecurity student from Hyderabad. This blog is where I write down what I'm learning
+I'm SneakyRam, a cybersecurity student. This blog is where I write down what I'm learning
 and how I build my projects, so I understand them properly and so you can follow along.
 
 You'll find three kinds of posts here:

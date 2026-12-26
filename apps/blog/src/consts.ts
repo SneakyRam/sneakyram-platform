@@ -2,7 +2,7 @@ export const SITE = {
   title: 'SneakyRam',
   tagline: 'Blog',
   description: 'Notes from a cybersecurity student: what I am learning, what I am building, and how I build it.',
-  author: 'Ram Gopal',
+  author: 'SneakyRam',
 };
 
 export const LINKS = {
